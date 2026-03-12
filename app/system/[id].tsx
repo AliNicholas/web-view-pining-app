@@ -26,7 +26,6 @@ import { setPendingDashboardError } from '@/lib/dashboard-error-store';
 import { getStoredSystemById } from '@/lib/system-storage';
 import type { SystemItem } from '@/types/system';
 
-const SPLASH_ICON = require('../../assets/images/splash-icon.png');
 
 const VIEWPORT_SCRIPT = `
   (function () {
@@ -56,7 +55,6 @@ const INTERNAL_WEBVIEW_PROTOCOLS = new Set(['http:', 'https:', 'about:', 'data:'
 function WebViewSplashLoader({ colors }: { colors: AppThemeColors }) {
   const pulse = useRef(new Animated.Value(0)).current;
   const spin = useRef(new Animated.Value(0)).current;
-  const drift = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     const pulseLoop = Animated.loop(
@@ -85,48 +83,19 @@ function WebViewSplashLoader({ colors }: { colors: AppThemeColors }) {
       })
     );
 
-    const driftLoop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(drift, {
-          toValue: 1,
-          duration: 2200,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(drift, {
-          toValue: 0,
-          duration: 2200,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ])
-    );
-
     pulseLoop.start();
     spinLoop.start();
-    driftLoop.start();
 
     return () => {
       pulseLoop.stop();
       spinLoop.stop();
-      driftLoop.stop();
       pulse.stopAnimation();
       spin.stopAnimation();
-      drift.stopAnimation();
       pulse.setValue(0);
       spin.setValue(0);
-      drift.setValue(0);
     };
-  }, [drift, pulse, spin]);
+  }, [pulse, spin]);
 
-  const backdropOpacity = drift.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.08, 0.16],
-  });
-  const backdropScale = drift.interpolate({
-    inputRange: [0, 1],
-    outputRange: [1, 1.06],
-  });
   const glowOpacity = pulse.interpolate({
     inputRange: [0, 1],
     outputRange: [0.16, 0.36],
@@ -154,17 +123,6 @@ function WebViewSplashLoader({ colors }: { colors: AppThemeColors }) {
 
   return (
     <View style={styles.loaderContent}>
-      <Animated.Image
-        source={SPLASH_ICON}
-        resizeMode="contain"
-        style={[
-          styles.loaderBackdropArtwork,
-          {
-            opacity: backdropOpacity,
-            transform: [{ scale: backdropScale }],
-          },
-        ]}
-      />
 
       <Animated.View
         style={[
@@ -529,12 +487,14 @@ export default function SystemWebViewScreen() {
             }}
             onError={(event) => {
               const description = event.nativeEvent.description?.trim();
-              returnToDashboardWithError(
-                'Gagal membuka sistem',
-                description
+              const normalizedDescription = description?.toUpperCase();
+              const message = normalizedDescription?.includes('ERR_CLEARTEXT_NOT_PERMITTED')
+                ? 'Koneksi HTTP ke server ini masih diblokir oleh build Android yang terpasang. Jika ini server LAN atau IP lokal, pakai URL http:// lalu install ulang build terbaru yang sudah membawa izin cleartext traffic.'
+                : description
                   ? `Halaman tidak bisa dibuka: ${description}`
-                  : 'WebView tidak dapat membuka URL sistem. Periksa alamat atau server tujuan lalu coba lagi.'
-              );
+                  : 'WebView tidak dapat membuka URL sistem. Periksa alamat atau server tujuan lalu coba lagi.';
+
+              returnToDashboardWithError('Gagal membuka sistem', message);
             }}
             onHttpError={(event) => {
               const isTopFrame = (event.nativeEvent as { isTopFrame?: boolean }).isTopFrame;
@@ -595,11 +555,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     width: '100%',
     height: '100%',
-  },
-  loaderBackdropArtwork: {
-    position: 'absolute',
-    width: '74%',
-    height: '74%',
   },
   loaderGlow: {
     position: 'absolute',
@@ -731,6 +686,9 @@ function createThemeStyles(colors: AppThemeColors) {
 
   });
 }
+
+
+
 
 
 

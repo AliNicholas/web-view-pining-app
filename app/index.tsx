@@ -78,7 +78,8 @@ const PIN_KEYPAD_ROWS = [
   ['clear', '0', 'backspace'],
 ] as const;
 
-const SCREEN_PINNING_RETRY_DELAYS_MS = [160, 320, 520] as const;
+const SCREEN_PINNING_RETRY_DELAYS_MS = [220, 480, 900, 1500] as const;
+const SCREEN_PINNING_FINAL_CONFIRMATION_DELAY_MS = 1800;
 
 function wait(milliseconds: number) {
   return new Promise((resolve) => {
@@ -316,7 +317,6 @@ export default function DashboardScreen() {
 
     showSystemActions(action.system);
   }
-
   async function resolveScreenPinningState(targetMode: 'start' | 'stop') {
     let nextState = await getScreenPinningStateAsync();
     const reachedTarget =
@@ -349,11 +349,19 @@ export default function DashboardScreen() {
 
     try {
       if (mode === 'start') {
-        await startScreenPinningAsync();
-        const nextState = await resolveScreenPinningState('start');
-        setScreenPinningState(nextState);
+        const requestedState = await startScreenPinningAsync();
+        const optimisticState = requestedState === 'none' ? 'pinned' : requestedState;
+        setScreenPinningState(optimisticState);
 
-        if (nextState === 'none') {
+        let confirmedState = await resolveScreenPinningState('start');
+        if (confirmedState === 'none') {
+          await wait(SCREEN_PINNING_FINAL_CONFIRMATION_DELAY_MS);
+          confirmedState = await getScreenPinningStateAsync();
+        }
+
+        setScreenPinningState(confirmedState === 'none' ? requestedState : confirmedState);
+
+        if (confirmedState === 'none') {
           Alert.alert(
             'Sematan belum aktif',
             'Android belum masuk ke mode sematkan. Pastikan Screen pinning atau Sematkan aplikasi aktif di pengaturan perangkat, lalu aktifkan juga opsi minta verifikasi saat melepas sematan.'
@@ -1424,6 +1432,10 @@ const styles = StyleSheet.create({
     color: '#334155',
     fontSize: 18,
     fontWeight: '800',
+  },
+  pinActionRow: {
+    flexDirection: 'row',
+    gap: 12,
   },
   modalCard: {
     borderRadius: 28,
