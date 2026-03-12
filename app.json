@@ -9,9 +9,24 @@
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Aplikasi memerlukan akses kamera untuk mengambil foto dari halaman web di dalam WebView.",
+        "NSMicrophoneUsageDescription": "Aplikasi memerlukan akses mikrofon untuk fitur panggilan atau rekam video di halaman web di dalam WebView.",
+        "NSPhotoLibraryUsageDescription": "Aplikasi memerlukan akses galeri untuk memilih foto saat upload dari halaman web di dalam WebView.",
+        "NSPhotoLibraryAddUsageDescription": "Aplikasi memerlukan akses galeri untuk menyimpan hasil foto jika diminta oleh halaman web."
+      }
     },
     "android": {
+      "permissions": [
+        "CAMERA",
+        "RECORD_AUDIO",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE",
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO"
+      ],
+      "usesCleartextTraffic": true,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -38,11 +53,33 @@
             "backgroundColor": "#000000"
           }
         }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Aplikasi memerlukan akses kamera untuk mengambil foto dari halaman web di dalam WebView.",
+          "microphonePermission": "Aplikasi memerlukan akses mikrofon untuk fitur panggilan atau rekam video di halaman web di dalam WebView.",
+          "recordAudioAndroid": true
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Aplikasi memerlukan akses galeri untuk memilih foto saat upload dari halaman web di dalam WebView.",
+          "savePhotosPermission": "Aplikasi memerlukan akses galeri untuk menyimpan hasil foto jika diminta oleh halaman web."
+        }
       ]
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "appPin": "",
+      "router": {},
+      "eas": {
+        "projectId": "1e414c42-2292-4244-9231-516eb4ebd63c"
+      }
     }
   }
 }
