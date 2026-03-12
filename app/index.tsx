@@ -976,10 +976,18 @@ export default function DashboardScreen() {
                 <Text style={[styles.actionTitle, themedStyles.actionTitle]}>{selectedSystem.name}</Text>
                 <View style={[styles.actionUrlChip, themedStyles.actionUrlChip]}>
                   <MaterialCommunityIcons name="web" size={16} color={colors.textMuted} />
-                  <Text numberOfLines={2} style={[styles.actionUrlChipText, themedStyles.actionUrlChipText]}>
-                    {selectedSystem.url.replace(/^https?:\/\//, '')}
+                  <Text selectable style={[styles.actionUrlChipText, themedStyles.actionUrlChipText]}>
+                    {selectedSystem.url}
                   </Text>
                 </View>
+
+                {selectedSystem.url.toLowerCase().startsWith('http://') ? (
+                  <Text style={[styles.actionNoticeText, themedStyles.actionNoticeText]}>
+                    URL HTTP tetap bisa dibuka, tetapi kamera dari halaman web biasanya diblokir oleh
+                    browser/WebView. Gunakan HTTPS agar scan atau ambil foto dari halaman web bisa
+                    berjalan.
+                  </Text>
+                ) : null}
 
                 <View style={[styles.actionDivider, themedStyles.actionDivider]} />
 
@@ -1632,6 +1640,12 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
+  actionNoticeText: {
+    color: '#dc2626',
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+  },
   actionDivider: {
     width: '100%',
     height: 1,
@@ -1990,6 +2004,9 @@ function createThemeStyles(colors: AppThemeColors) {
     actionUrlChipText: {
       color: colors.textMuted,
     },
+    actionNoticeText: {
+      color: colors.destructive,
+    },
     actionDivider: {
       backgroundColor: colors.borderSoft,
     },
@@ -2052,6 +2069,7 @@ function createThemeStyles(colors: AppThemeColors) {
     },
   });
 }
+
 
 
 
