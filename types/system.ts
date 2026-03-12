@@ -3,4 +3,5 @@ export type SystemItem = {
   name: string;
   url: string;
   createdAt: string;
+  iconDataUri?: string | null;
 };

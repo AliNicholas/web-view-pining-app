@@ -31,7 +31,7 @@ yarn-error.*
 *.pem
 
 # local env files
-.env*.local`
+.env*.local
 .env
 
 # typescript
@@ -39,6 +39,14 @@ yarn-error.*
 
 app-example
 
+# local Expo modules native build output
+modules/**/android/build/
+modules/**/android/.gradle/
+modules/**/android/.kotlin/
+modules/**/android/.cxx/
+modules/**/android/local.properties
+
 # generated native folders
 /ios
 /android
+

@@ -55,6 +55,7 @@ export default function SystemWebViewScreen() {
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
+  const [hasInitialPageLoaded, setHasInitialPageLoaded] = useState(false);
   const [permissionState, setPermissionState] = useState<PermissionState>(
     Platform.OS === 'web' ? 'ready' : 'idle'
   );
@@ -119,6 +120,15 @@ export default function SystemWebViewScreen() {
     requestNativePermissions();
   }, [permissionState, requestNativePermissions, system]);
 
+  useEffect(() => {
+    if (!system) {
+      return;
+    }
+
+    setHasError(false);
+    setHasInitialPageLoaded(false);
+  }, [system]);
+
   useFocusEffect(
     useCallback(() => {
       if (Platform.OS !== 'android') {
@@ -142,7 +152,6 @@ export default function SystemWebViewScreen() {
 
   function handleNavigationStateChange(state: WebViewNavigation) {
     setCanGoBack(state.canGoBack);
-    setHasError(false);
   }
 
   function shouldLoadInsideWebView(url: string) {
@@ -179,17 +188,13 @@ export default function SystemWebViewScreen() {
     void Linking.openURL(targetUrl).catch(() => undefined);
   }, []);
 
-  if (isLoading) {
-    return (
-      <SafeAreaView style={styles.loadingContainer} edges={['left', 'right', 'bottom']}>
-        <Stack.Screen options={{ title: 'Memuat sistem...' }} />
-        <ActivityIndicator size="large" color="#60a5fa" />
-        <Text style={styles.loadingText}>Menyiapkan WebView...</Text>
-      </SafeAreaView>
-    );
+  function handleReload() {
+    setHasError(false);
+    setHasInitialPageLoaded(false);
+    webViewRef.current?.reload();
   }
 
-  if (!system) {
+  if (!isLoading && !system) {
     return (
       <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
         <Stack.Screen options={{ title: 'Sistem tidak ditemukan' }} />
@@ -202,7 +207,7 @@ export default function SystemWebViewScreen() {
     );
   }
 
-  if (Platform.OS === 'web') {
+  if (Platform.OS === 'web' && system) {
     return (
       <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
         <Stack.Screen options={{ title: system.name }} />
@@ -218,17 +223,7 @@ export default function SystemWebViewScreen() {
     );
   }
 
-  if (permissionState === 'checking') {
-    return (
-      <SafeAreaView style={styles.loadingContainer} edges={['left', 'right', 'bottom']}>
-        <Stack.Screen options={{ title: system.name }} />
-        <ActivityIndicator size="large" color="#60a5fa" />
-        <Text style={styles.loadingText}>Menyiapkan akses kamera...</Text>
-      </SafeAreaView>
-    );
-  }
-
-  if (permissionState === 'blocked') {
+  if (permissionState === 'blocked' && system) {
     return (
       <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
         <Stack.Screen options={{ title: system.name }} />
@@ -248,60 +243,89 @@ export default function SystemWebViewScreen() {
     );
   }
 
+  const loaderMessage = isLoading
+    ? 'Menyiapkan WebView...'
+    : permissionState === 'checking'
+      ? 'Menyiapkan akses kamera...'
+      : system
+        ? `Memuat ${system.name}...`
+        : 'Menyiapkan WebView...';
+
+  const showLoader = !hasError && (isLoading || permissionState === 'checking' || !hasInitialPageLoaded);
+
   return (
     <SafeAreaView style={styles.container} edges={['left', 'right', 'bottom']}>
-      <Stack.Screen options={{ title: system.name }} />
-      {hasError ? (
-        <View style={styles.errorBanner}>
-          <Text style={styles.errorBannerText}>
-            Halaman gagal dimuat. Cek URL sistem atau koneksi internet perangkat.
-          </Text>
-        </View>
-      ) : null}
-      <WebView
-        ref={webViewRef}
-        source={{ uri: system.url }}
-        style={styles.webview}
-        containerStyle={styles.webviewContainer}
-        originWhitelist={['*']}
-        javaScriptEnabled
-        javaScriptCanOpenWindowsAutomatically
-        domStorageEnabled
-        cacheEnabled
-        allowFileAccess
-        allowFileAccessFromFileURLs
-        allowUniversalAccessFromFileURLs
-        allowsFullscreenVideo
-        allowsInlineMediaPlayback
-        allowsBackForwardNavigationGestures
-        allowsProtectedMedia
-        automaticallyAdjustContentInsets
-        contentInsetAdjustmentBehavior="always"
-        mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
-        mediaPlaybackRequiresUserAction={false}
-        mixedContentMode="always"
-        scalesPageToFit
-        setBuiltInZoomControls={false}
-        setDisplayZoomControls={false}
-        setSupportMultipleWindows={false}
-        sharedCookiesEnabled
-        showsHorizontalScrollIndicator={false}
-        thirdPartyCookiesEnabled
-        startInLoadingState
-        injectedJavaScriptBeforeContentLoaded={VIEWPORT_SCRIPT}
-        onLoadStart={() => setHasError(false)}
-        onError={() => setHasError(true)}
-        onHttpError={() => setHasError(true)}
-        onOpenWindow={handleOpenWindow}
-        onNavigationStateChange={handleNavigationStateChange}
-        onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-        renderLoading={() => (
-          <View style={styles.loadingContainer}>
+      <Stack.Screen options={{ title: system?.name ?? 'Memuat sistem...' }} />
+      <View style={styles.webviewStage}>
+        {system && permissionState === 'ready' ? (
+          <WebView
+            ref={webViewRef}
+            source={{ uri: system.url }}
+            style={styles.webview}
+            containerStyle={styles.webviewContainer}
+            originWhitelist={['*']}
+            javaScriptEnabled
+            javaScriptCanOpenWindowsAutomatically
+            domStorageEnabled
+            cacheEnabled
+            allowFileAccess
+            allowFileAccessFromFileURLs
+            allowUniversalAccessFromFileURLs
+            allowsFullscreenVideo
+            allowsInlineMediaPlayback
+            allowsBackForwardNavigationGestures
+            allowsProtectedMedia
+            automaticallyAdjustContentInsets
+            contentInsetAdjustmentBehavior="always"
+            mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
+            mediaPlaybackRequiresUserAction={false}
+            mixedContentMode="always"
+            scalesPageToFit
+            setBuiltInZoomControls={false}
+            setDisplayZoomControls={false}
+            setSupportMultipleWindows={false}
+            sharedCookiesEnabled
+            showsHorizontalScrollIndicator={false}
+            thirdPartyCookiesEnabled
+            injectedJavaScriptBeforeContentLoaded={VIEWPORT_SCRIPT}
+            onLoadStart={() => setHasError(false)}
+            onLoad={() => {
+              setHasError(false);
+              setHasInitialPageLoaded(true);
+            }}
+            onError={() => {
+              setHasError(true);
+              setHasInitialPageLoaded(true);
+            }}
+            onHttpError={() => {
+              setHasError(true);
+              setHasInitialPageLoaded(true);
+            }}
+            onOpenWindow={handleOpenWindow}
+            onNavigationStateChange={handleNavigationStateChange}
+            onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+          />
+        ) : null}
+
+        {showLoader ? (
+          <View style={styles.loaderOverlay}>
             <ActivityIndicator size="large" color="#60a5fa" />
-            <Text style={styles.loadingText}>Memuat {system.name}...</Text>
+            <Text style={styles.loadingText}>{loaderMessage}</Text>
           </View>
-        )}
-      />
+        ) : null}
+
+        {hasError ? (
+          <View style={styles.errorOverlay}>
+            <Text style={styles.errorTitle}>Halaman belum bisa dimuat</Text>
+            <Text style={styles.errorText}>
+              Periksa URL sistem, koneksi internet, atau server tujuan lalu coba lagi.
+            </Text>
+            <Pressable style={styles.primaryButton} onPress={handleReload}>
+              <Text style={styles.primaryButtonText}>Muat Ulang</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
     </SafeAreaView>
   );
 }
@@ -311,6 +335,11 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0f172a',
   },
+  webviewStage: {
+    flex: 1,
+    position: 'relative',
+    backgroundColor: '#0f172a',
+  },
   webviewContainer: {
     flex: 1,
   },
@@ -318,16 +347,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#ffffff',
   },
-  loadingContainer: {
-    flex: 1,
+  loaderOverlay: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 12,
     backgroundColor: '#0f172a',
+    paddingHorizontal: 24,
   },
   loadingText: {
     color: '#cbd5e1',
     fontSize: 15,
+    textAlign: 'center',
   },
   feedbackContainer: {
     flex: 1,
@@ -354,6 +385,7 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     backgroundColor: '#2563eb',
     paddingVertical: 14,
+    paddingHorizontal: 18,
     alignItems: 'center',
   },
   primaryButtonText: {
@@ -373,13 +405,25 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
   },
-  errorBanner: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    backgroundColor: '#7f1d1d',
+  errorOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 14,
+    backgroundColor: 'rgba(15, 23, 42, 0.96)',
+    paddingHorizontal: 24,
   },
-  errorBannerText: {
-    color: '#fee2e2',
-    fontSize: 13,
+  errorTitle: {
+    color: '#f8fafc',
+    fontSize: 24,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  errorText: {
+    color: '#cbd5e1',
+    fontSize: 15,
+    lineHeight: 22,
+    textAlign: 'center',
   },
 });
+

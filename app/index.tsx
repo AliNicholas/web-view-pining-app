@@ -1,10 +1,14 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Camera, CameraView } from 'expo-camera';
+import Constants from 'expo-constants';
+import * as ImagePicker from 'expo-image-picker';
 import { Stack, useRouter } from 'expo-router';
-import { startTransition, useEffect, useState } from 'react';
+import { startTransition, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
+  Image,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -15,6 +19,7 @@ import {
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -24,28 +29,116 @@ import {
   getStoredSystems,
   getSystemColor,
   getSystemInitials,
+  normalizeSystemUrl,
   saveStoredSystems,
 } from '@/lib/system-storage';
+import {
+  getScreenPinningStateAsync,
+  startScreenPinningAsync,
+  stopScreenPinningAsync,
+  type ScreenPinningState,
+} from '@/modules/expo-screen-pinning';
 import type { SystemItem } from '@/types/system';
 
-const EMPTY_FORM = {
-  name: '',
-  url: '',
+type ScannerState = 'idle' | 'checking' | 'ready' | 'blocked';
+type SystemFormState = {
+  name: string;
+  url: string;
+  iconDataUri: string | null;
+};
+type AdminAction =
+  | { type: 'create-system' }
+  | { type: 'screen-pinning'; mode: 'start' | 'stop' }
+  | { type: 'system-actions'; system: SystemItem };
+
+type SystemAvatarProps = {
+  name: string;
+  seed: string;
+  iconDataUri?: string | null;
+  size: number;
+  textSize?: number;
 };
 
-type ScannerState = 'idle' | 'checking' | 'ready' | 'blocked';
+const EMPTY_FORM: SystemFormState = {
+  name: '',
+  url: '',
+  iconDataUri: null,
+};
+
+const ADMIN_PIN = String(Constants.expoConfig?.extra?.adminPin ?? '').trim();
+const MAX_ADMIN_PIN_INPUT = 10;
+const PIN_KEYPAD_ROWS = [
+  ['1', '2', '3'],
+  ['4', '5', '6'],
+  ['7', '8', '9'],
+  ['clear', '0', 'backspace'],
+] as const;
+
+function SystemAvatar({ name, seed, iconDataUri, size, textSize }: SystemAvatarProps) {
+  const borderRadius = Math.max(20, Math.round(size * 0.33));
+
+  return (
+    <View
+      style={[
+        styles.avatarShell,
+        {
+          width: size,
+          height: size,
+          borderRadius,
+          backgroundColor: getSystemColor(seed),
+        },
+      ]}>
+      {iconDataUri ? (
+        <Image
+          source={{ uri: iconDataUri }}
+          style={{ width: size, height: size, borderRadius }}
+          resizeMode="cover"
+        />
+      ) : (
+        <Text style={[styles.avatarText, { fontSize: textSize ?? Math.max(20, size * 0.3) }]}>
+          {getSystemInitials(name)}
+        </Text>
+      )}
+    </View>
+  );
+}
 
 export default function DashboardScreen() {
   const router = useRouter();
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const longPressSystemIdRef = useRef<string | null>(null);
   const [systems, setSystems] = useState<SystemItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isDialogVisible, setIsDialogVisible] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [form, setForm] = useState<SystemFormState>(EMPTY_FORM);
+  const [selectedSystem, setSelectedSystem] = useState<SystemItem | null>(null);
+  const [editingSystem, setEditingSystem] = useState<SystemItem | null>(null);
+  const [isPickingIcon, setIsPickingIcon] = useState(false);
   const [isScannerVisible, setIsScannerVisible] = useState(false);
   const [scannerState, setScannerState] = useState<ScannerState>('idle');
   const [scannerMessage, setScannerMessage] = useState<string | null>(null);
   const [isScannerLocked, setIsScannerLocked] = useState(false);
+  const [isAdminPinVisible, setIsAdminPinVisible] = useState(false);
+  const [pendingAdminAction, setPendingAdminAction] = useState<AdminAction | null>(null);
+  const [adminPinValue, setAdminPinValue] = useState('');
+  const [adminPinError, setAdminPinError] = useState<string | null>(null);
+  const [screenPinningState, setScreenPinningState] = useState<ScreenPinningState>(
+    Platform.OS === 'android' ? 'none' : 'unsupported'
+  );
+  const [isScreenPinningBusy, setIsScreenPinningBusy] = useState(false);
+
+  const isCompactGrid = screenWidth < 380;
+  const systemTileWidth = isCompactGrid ? '47%' : '30.5%';
+  const modalWidth = Math.min(screenWidth - 32, 368);
+  const scannerFrameWidth = Math.min(screenWidth - 40, 420);
+  const scannerFrameHeight = Math.max(
+    Math.min(screenHeight * 0.5, scannerFrameWidth * 1.15),
+    260
+  );
+  const scannerGuideSize = Math.min(scannerFrameWidth * 0.56, scannerFrameHeight * 0.56, 220);
+  const isScreenPinned =
+    screenPinningState === 'pinned' || screenPinningState === 'locked';
 
   useEffect(() => {
     let isMounted = true;
@@ -78,8 +171,53 @@ export default function DashboardScreen() {
     };
   }, []);
 
-  function openDialog() {
+  useEffect(() => {
+    if (Platform.OS !== 'android') {
+      setScreenPinningState('unsupported');
+      return;
+    }
+
+    let isMounted = true;
+
+    async function syncScreenPinningState() {
+      try {
+        const nextState = await getScreenPinningStateAsync();
+        if (isMounted) {
+          setScreenPinningState(nextState);
+        }
+      } catch {
+        if (isMounted) {
+          setScreenPinningState('none');
+        }
+      }
+    }
+
+    void syncScreenPinningState();
+
+    const appStateSubscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void syncScreenPinningState();
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      appStateSubscription.remove();
+    };
+  }, []);
+
+  function showCreateDialog() {
+    setEditingSystem(null);
+    setForm(EMPTY_FORM);
     setIsDialogVisible(true);
+  }
+
+  function showSystemActions(system: SystemItem) {
+    setSelectedSystem(system);
+  }
+
+  function closeSystemActions() {
+    setSelectedSystem(null);
   }
 
   function closeScanner() {
@@ -90,13 +228,191 @@ export default function DashboardScreen() {
   }
 
   function closeDialog() {
-    if (isSaving) {
+    if (isSaving || isPickingIcon) {
       return;
     }
 
     closeScanner();
     setIsDialogVisible(false);
+    setEditingSystem(null);
     setForm(EMPTY_FORM);
+  }
+
+  function closeAdminPinDialog() {
+    setIsAdminPinVisible(false);
+    setPendingAdminAction(null);
+    setAdminPinValue('');
+    setAdminPinError(null);
+  }
+
+  function requestAdminAccess(action: AdminAction) {
+    if (!ADMIN_PIN) {
+      Alert.alert(
+        'PIN admin belum diatur',
+        'Tambahkan ADMIN_PIN atau PIN di file .env untuk local/dev, atau set environment variable yang sama di EAS Build untuk APK hasil build.'
+      );
+      return;
+    }
+
+    if (!/^\d+$/.test(ADMIN_PIN)) {
+      Alert.alert(
+        'PIN admin belum valid',
+        'PIN admin di .env harus berupa angka saja agar bisa dipakai di keypad ini.'
+      );
+      return;
+    }
+
+    setPendingAdminAction(action);
+    setAdminPinValue('');
+    setAdminPinError(null);
+    setIsAdminPinVisible(true);
+  }
+
+  function runAdminAction(action: AdminAction) {
+    if (action.type === 'create-system') {
+      showCreateDialog();
+      return;
+    }
+
+    if (action.type === 'screen-pinning') {
+      void handleToggleScreenPinning(action.mode);
+      return;
+    }
+
+    showSystemActions(action.system);
+  }
+
+  async function handleToggleScreenPinning(mode: 'start' | 'stop') {
+    if (Platform.OS !== 'android') {
+      Alert.alert('Fitur Android', 'Sematkan aplikasi hanya tersedia di perangkat Android.');
+      return;
+    }
+
+    setIsScreenPinningBusy(true);
+
+    try {
+      if (mode === 'start') {
+        await startScreenPinningAsync();
+        const nextState = await getScreenPinningStateAsync();
+        setScreenPinningState(nextState);
+
+        if (nextState === 'none') {
+          Alert.alert(
+            'Sematan belum aktif',
+            'Android belum masuk ke mode sematkan. Pastikan Screen pinning atau Sematkan aplikasi aktif di pengaturan perangkat, lalu aktifkan juga opsi minta verifikasi saat melepas sematan.'
+          );
+        }
+
+        return;
+      }
+
+      await stopScreenPinningAsync();
+      const nextState = await getScreenPinningStateAsync();
+      setScreenPinningState(nextState);
+    } catch {
+      Alert.alert(
+        mode === 'start' ? 'Gagal menyematkan aplikasi' : 'Gagal melepas sematan',
+        mode === 'start'
+          ? 'Android belum mengizinkan screen pinning pada perangkat ini. Pastikan fitur Sematkan aplikasi aktif di pengaturan keamanan perangkat.'
+          : 'Sematan belum bisa dilepas dari aplikasi. Gunakan gesture lepas sematan bawaan Android jika perlu.'
+      );
+    } finally {
+      setIsScreenPinningBusy(false);
+    }
+  }
+
+  function handleAdminPinDigit(digit: string) {
+    setAdminPinError(null);
+    setAdminPinValue((current) => {
+      if (current.length >= MAX_ADMIN_PIN_INPUT) {
+        return current;
+      }
+
+      return `${current}${digit}`;
+    });
+  }
+
+  function handleAdminPinBackspace() {
+    setAdminPinError(null);
+    setAdminPinValue((current) => current.slice(0, -1));
+  }
+
+  function handleAdminPinClear() {
+    setAdminPinError(null);
+    setAdminPinValue('');
+  }
+
+  function handleSubmitAdminPin() {
+    if (!pendingAdminAction) {
+      return;
+    }
+
+    if (adminPinValue !== ADMIN_PIN) {
+      setAdminPinValue('');
+      setAdminPinError('PIN admin tidak sesuai. Coba lagi.');
+      return;
+    }
+
+    const action = pendingAdminAction;
+    closeAdminPinDialog();
+    runAdminAction(action);
+  }
+
+  async function handlePickIcon() {
+    if (Platform.OS === 'web') {
+      Alert.alert(
+        'Upload ikon belum tersedia',
+        'Gunakan perangkat Android atau iPhone untuk memilih ikon dari galeri.'
+      );
+      return;
+    }
+
+    setIsPickingIcon(true);
+
+    try {
+      const currentPermission = await ImagePicker.getMediaLibraryPermissionsAsync();
+      const permission = currentPermission.granted
+        ? currentPermission
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+
+      if (!permission.granted) {
+        Alert.alert(
+          'Izin galeri dibutuhkan',
+          'Aktifkan akses galeri agar ikon sistem bisa dipilih dari perangkat.'
+        );
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.5,
+        base64: true,
+        exif: false,
+      });
+
+      if (result.canceled || !result.assets?.length) {
+        return;
+      }
+
+      const pickedAsset = result.assets[0];
+
+      if (!pickedAsset.base64) {
+        Alert.alert('Ikon belum bisa dipakai', 'Coba pilih gambar lain dari galeri perangkat.');
+        return;
+      }
+
+      const mimeType = pickedAsset.mimeType ?? 'image/jpeg';
+      setForm((current) => ({
+        ...current,
+        iconDataUri: `data:${mimeType};base64,${pickedAsset.base64}`,
+      }));
+    } catch {
+      Alert.alert('Gagal memilih ikon', 'Galeri perangkat belum bisa dibuka sekarang.');
+    } finally {
+      setIsPickingIcon(false);
+    }
   }
 
   async function openScanner() {
@@ -169,6 +485,39 @@ export default function DashboardScreen() {
     ]);
   }
 
+  function handleOpenSystem(system: SystemItem) {
+    closeSystemActions();
+    router.push({
+      pathname: '/system/[id]',
+      params: { id: system.id },
+    });
+  }
+
+  function handleSystemPress(system: SystemItem) {
+    if (longPressSystemIdRef.current === system.id) {
+      longPressSystemIdRef.current = null;
+      return;
+    }
+
+    handleOpenSystem(system);
+  }
+
+  function handleSystemLongPress(system: SystemItem) {
+    longPressSystemIdRef.current = system.id;
+    requestAdminAccess({ type: 'system-actions', system });
+  }
+
+  function openEditDialog(system: SystemItem) {
+    closeSystemActions();
+    setEditingSystem(system);
+    setForm({
+      name: system.name,
+      url: system.url,
+      iconDataUri: system.iconDataUri ?? null,
+    });
+    setIsDialogVisible(true);
+  }
+
   async function handleSaveSystem() {
     const trimmedName = form.name.trim();
 
@@ -177,25 +526,40 @@ export default function DashboardScreen() {
       return;
     }
 
-    let newSystem: SystemItem;
+    let normalizedUrl: string;
 
     try {
-      newSystem = createSystemItem(trimmedName, form.url);
+      normalizedUrl = normalizeSystemUrl(form.url);
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : 'Masukkan URL yang valid, misalnya https://erp.perusahaan.com';
+        error instanceof Error
+          ? error.message
+          : 'Masukkan URL yang valid, misalnya https://erp.perusahaan.com';
 
       Alert.alert('URL belum valid', message);
       return;
     }
 
-    const nextSystems = [newSystem, ...systems];
     setIsSaving(true);
 
     try {
+      const nextSystems = editingSystem
+        ? systems.map((system) =>
+            system.id === editingSystem.id
+              ? {
+                  ...system,
+                  name: trimmedName,
+                  url: normalizedUrl,
+                  iconDataUri: form.iconDataUri,
+                }
+              : system
+          )
+        : [createSystemItem(trimmedName, normalizedUrl, form.iconDataUri), ...systems];
+
       await saveStoredSystems(nextSystems);
       setSystems(nextSystems);
       setForm(EMPTY_FORM);
+      setEditingSystem(null);
       closeScanner();
       setIsDialogVisible(false);
     } catch {
@@ -209,9 +573,40 @@ export default function DashboardScreen() {
     <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
       <Stack.Screen options={{ title: 'Dashboard' }} />
       <View style={styles.screen}>
-        <View style={styles.headerBlock}>
-          <Text style={styles.overline}>ASM DIGITAL</Text>
-          <Text style={styles.title}>Dashboard Sistem</Text>
+        <View style={styles.headerRow}>
+          <View style={styles.headerBlock}>
+            <Text style={styles.overline}>ASM DIGITAL</Text>
+            <Text style={styles.title}>Dashboard Sistem</Text>
+          </View>
+
+          {Platform.OS === 'android' ? (
+            <Pressable
+              disabled={isScreenPinningBusy}
+              style={[
+                styles.pinningChip,
+                isScreenPinned && styles.pinningChipActive,
+                isScreenPinningBusy && styles.pinningChipDisabled,
+              ]}
+              onPress={() =>
+                requestAdminAccess({
+                  type: 'screen-pinning',
+                  mode: isScreenPinned ? 'stop' : 'start',
+                })
+              }>
+              <MaterialCommunityIcons
+                name={isScreenPinned ? 'pin-off-outline' : 'pin-outline'}
+                size={18}
+                color={isScreenPinned ? '#1d4ed8' : '#334155'}
+              />
+              <Text
+                style={[
+                  styles.pinningChipText,
+                  isScreenPinned && styles.pinningChipTextActive,
+                ]}>
+                {isScreenPinningBusy ? 'Memproses' : isScreenPinned ? 'Lepas' : 'Sematkan'}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
 
         {isLoading ? (
@@ -222,46 +617,24 @@ export default function DashboardScreen() {
         ) : (
           <ScrollView
             contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}>
             <View style={styles.grid}>
-              <Pressable style={[styles.card, styles.addCard]} onPress={openDialog}>
-                <View style={styles.addIconWrapper}>
-                  <MaterialCommunityIcons name="plus" size={32} color="#2563eb" />
-                </View>
-                <Text style={styles.addCardTitle}>Tambah Sistem</Text>
-                <Text style={styles.addCardDescription}>
-                  Simpan nama sistem dan URL WebView baru.
-                </Text>
-              </Pressable>
-
               {systems.map((system) => (
                 <Pressable
                   key={system.id}
-                  style={styles.card}
-                  onPress={() =>
-                    router.push({
-                      pathname: '/system/[id]',
-                      params: { id: system.id },
-                    })
-                  }>
-                  <View style={styles.systemCardTopRow}>
-                    <View style={[styles.systemBadge, { backgroundColor: getSystemColor(system.id) }]}>
-                      <Text style={styles.systemBadgeText}>{getSystemInitials(system.name)}</Text>
-                    </View>
-                    <Pressable
-                      style={styles.deleteSystemButton}
-                      onPress={(event) => {
-                        event.stopPropagation();
-                        confirmDeleteSystem(system);
-                      }}>
-                      <MaterialCommunityIcons name="trash-can-outline" size={18} color="#ef4444" />
-                    </Pressable>
-                  </View>
+                  delayLongPress={450}
+                  style={[styles.systemTile, { width: systemTileWidth }]}
+                  onPress={() => handleSystemPress(system)}
+                  onLongPress={() => handleSystemLongPress(system)}>
+                  <SystemAvatar
+                    name={system.name}
+                    seed={system.id}
+                    iconDataUri={system.iconDataUri}
+                    size={72}
+                  />
                   <Text numberOfLines={2} style={styles.systemName}>
                     {system.name}
-                  </Text>
-                  <Text numberOfLines={1} style={styles.systemUrl}>
-                    {system.url.replace(/^https?:\/\//, '')}
                   </Text>
                 </Pressable>
               ))}
@@ -271,12 +644,100 @@ export default function DashboardScreen() {
               <View style={styles.emptyState}>
                 <Text style={styles.emptyTitle}>Belum ada sistem tersimpan</Text>
                 <Text style={styles.emptyDescription}>
-                  Tekan kartu tambah di atas untuk memasukkan nama sistem dan URL aplikasi web.
+                  Tekan tombol plus di kanan bawah lalu masukkan PIN admin untuk menambahkan sistem.
                 </Text>
               </View>
             ) : null}
           </ScrollView>
         )}
+
+        <Pressable
+          style={styles.floatingAddButton}
+          onPress={() => requestAdminAccess({ type: 'create-system' })}>
+          <MaterialCommunityIcons name="plus" size={30} color="#ffffff" />
+        </Pressable>
+
+        <Modal
+          animationType="fade"
+          transparent
+          visible={isAdminPinVisible}
+          onRequestClose={closeAdminPinDialog}>
+          <View style={styles.pinOverlay}>
+            <Pressable style={styles.modalBackdrop} onPress={closeAdminPinDialog} />
+            <View style={[styles.pinCard, { width: modalWidth }]}>
+              <Text style={styles.pinTitle}>PIN Admin</Text>
+              <Text style={styles.pinDescription}>
+                Masukkan PIN admin untuk membuka fitur admin dashboard.
+              </Text>
+
+              <View style={styles.pinValueSurface}>
+                <Text style={adminPinValue ? styles.pinValueText : styles.pinPlaceholderText}>
+                  {adminPinValue ? '•'.repeat(adminPinValue.length) : 'Masukkan PIN'}
+                </Text>
+              </View>
+
+              {adminPinError ? <Text style={styles.pinErrorText}>{adminPinError}</Text> : null}
+
+              <View style={styles.keypadRowsContainer}>
+                {PIN_KEYPAD_ROWS.map((row, rowIndex) => (
+                  <View key={`keypad-row-${rowIndex}`} style={styles.keypadRow}>
+                    {row.map((key) => {
+                      if (key === 'clear') {
+                        return (
+                          <Pressable
+                            key={key}
+                            style={[styles.keypadTile, styles.keypadUtilityTile]}
+                            onPress={handleAdminPinClear}>
+                            <Text style={styles.keypadUtilityText}>C</Text>
+                          </Pressable>
+                        );
+                      }
+
+                      if (key === 'backspace') {
+                        return (
+                          <Pressable
+                            key={key}
+                            style={[styles.keypadTile, styles.keypadUtilityTile]}
+                            onPress={handleAdminPinBackspace}>
+                            <MaterialCommunityIcons
+                              name="backspace-outline"
+                              size={22}
+                              color="#334155"
+                            />
+                          </Pressable>
+                        );
+                      }
+
+                      return (
+                        <Pressable
+                          key={key}
+                          style={styles.keypadTile}
+                          onPress={() => handleAdminPinDigit(key)}>
+                          <Text style={styles.keypadDigit}>{key}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ))}
+              </View>
+
+              <View style={styles.pinActionRow}>
+                <Pressable style={styles.secondaryButton} onPress={closeAdminPinDialog}>
+                  <Text style={styles.secondaryButtonText}>Batal</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.primaryButton,
+                    adminPinValue.length === 0 && styles.primaryButtonDisabled,
+                  ]}
+                  disabled={adminPinValue.length === 0}
+                  onPress={handleSubmitAdminPin}>
+                  <Text style={styles.primaryButtonText}>Buka</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </Modal>
 
         <Modal
           animationType="fade"
@@ -287,12 +748,49 @@ export default function DashboardScreen() {
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
             style={styles.modalOverlay}>
             <Pressable style={styles.modalBackdrop} onPress={closeDialog} />
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>Tambah Sistem</Text>
-              <Text style={styles.modalDescription}>
-                Isi nama sistem dan URL lengkapnya. Jika URL belum memakai protokol, aplikasi akan
-                otomatis menambahkan https://.
+            <View style={[styles.modalCard, { width: modalWidth, alignSelf: 'center' }]}>
+              <Text style={styles.modalTitle}>
+                {editingSystem ? 'Edit Sistem' : 'Tambah Sistem'}
               </Text>
+              <Text style={styles.modalDescription}>
+                Isi nama sistem, URL lengkap, lalu pilih ikon dari galeri jika dibutuhkan.
+              </Text>
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>Icon sistem</Text>
+                <View style={styles.iconPickerRow}>
+                  <SystemAvatar
+                    name={form.name || 'Web System'}
+                    seed={editingSystem?.id ?? (form.url || 'preview-system')}
+                    iconDataUri={form.iconDataUri}
+                    size={72}
+                  />
+                  <View style={styles.iconPickerActions}>
+                    <Pressable style={styles.iconPickerButton} onPress={handlePickIcon}>
+                      <MaterialCommunityIcons name="image-plus" size={18} color="#1d4ed8" />
+                      <Text style={styles.iconPickerButtonText}>
+                        {isPickingIcon ? 'Membuka galeri...' : 'Upload Icon'}
+                      </Text>
+                    </Pressable>
+                    {form.iconDataUri ? (
+                      <Pressable
+                        style={styles.iconResetButton}
+                        onPress={() => setForm((current) => ({ ...current, iconDataUri: null }))}>
+                        <MaterialCommunityIcons
+                          name="trash-can-outline"
+                          size={16}
+                          color="#dc2626"
+                        />
+                        <Text style={styles.iconResetButtonText}>Hapus Icon</Text>
+                      </Pressable>
+                    ) : (
+                      <Text style={styles.iconHelperText}>
+                        Pilih gambar persegi agar ikon lebih rapi.
+                      </Text>
+                    )}
+                  </View>
+                </View>
+              </View>
 
               <View style={styles.fieldGroup}>
                 <Text style={styles.fieldLabel}>Nama sistem</Text>
@@ -337,7 +835,7 @@ export default function DashboardScreen() {
                   style={[styles.primaryButton, isSaving && styles.primaryButtonDisabled]}
                   onPress={handleSaveSystem}>
                   <Text style={styles.primaryButtonText}>
-                    {isSaving ? 'Menyimpan...' : 'Simpan'}
+                    {isSaving ? 'Menyimpan...' : editingSystem ? 'Simpan Perubahan' : 'Simpan'}
                   </Text>
                 </Pressable>
               </View>
@@ -345,12 +843,66 @@ export default function DashboardScreen() {
           </KeyboardAvoidingView>
         </Modal>
 
+        <Modal
+          animationType="fade"
+          transparent
+          visible={Boolean(selectedSystem)}
+          onRequestClose={closeSystemActions}>
+          <View style={styles.actionOverlay}>
+            <Pressable style={styles.modalBackdrop} onPress={closeSystemActions} />
+            {selectedSystem ? (
+              <View style={[styles.actionCard, { width: modalWidth }]}>
+                <SystemAvatar
+                  name={selectedSystem.name}
+                  seed={selectedSystem.id}
+                  iconDataUri={selectedSystem.iconDataUri}
+                  size={84}
+                />
+                <Text style={styles.actionTitle}>{selectedSystem.name}</Text>
+                <Text numberOfLines={2} style={styles.actionUrl}>
+                  {selectedSystem.url.replace(/^https?:\/\//, '')}
+                </Text>
+
+                <View style={styles.actionButtons}>
+                  <Pressable
+                    style={styles.actionPrimaryButton}
+                    onPress={() => handleOpenSystem(selectedSystem)}>
+                    <MaterialCommunityIcons name="open-in-app" size={18} color="#ffffff" />
+                    <Text style={styles.actionPrimaryButtonText}>Masuk Sistem</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.actionSecondaryButton}
+                    onPress={() => openEditDialog(selectedSystem)}>
+                    <MaterialCommunityIcons name="pencil-outline" size={18} color="#334155" />
+                    <Text style={styles.actionSecondaryButtonText}>Edit Sistem</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.actionDeleteButton}
+                    onPress={() => {
+                      closeSystemActions();
+                      confirmDeleteSystem(selectedSystem);
+                    }}>
+                    <MaterialCommunityIcons
+                      name="trash-can-outline"
+                      size={18}
+                      color="#dc2626"
+                    />
+                    <Text style={styles.actionDeleteButtonText}>Hapus</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        </Modal>
+
         <Modal animationType="slide" visible={isScannerVisible} onRequestClose={closeScanner}>
           <SafeAreaView style={styles.scannerScreen} edges={['top', 'right', 'bottom', 'left']}>
             <View style={styles.scannerHeader}>
-              <View>
+              <View style={styles.scannerHeaderTextBlock}>
                 <Text style={styles.scannerTitle}>Scan QR URL</Text>
-                <Text style={styles.scannerSubtitle}>Arahkan kamera ke QR yang berisi tautan sistem.</Text>
+                <Text style={styles.scannerSubtitle}>
+                  Arahkan kamera ke QR yang berisi tautan sistem.
+                </Text>
               </View>
               <Pressable style={styles.scannerCloseButton} onPress={closeScanner}>
                 <Text style={styles.scannerCloseText}>Tutup</Text>
@@ -374,7 +926,9 @@ export default function DashboardScreen() {
                   <Pressable style={styles.primaryButton} onPress={openScanner}>
                     <Text style={styles.primaryButtonText}>Coba Lagi</Text>
                   </Pressable>
-                  <Pressable style={styles.secondaryWideButton} onPress={() => Linking.openSettings()}>
+                  <Pressable
+                    style={styles.secondaryWideButton}
+                    onPress={() => Linking.openSettings()}>
                     <Text style={styles.secondaryWideButtonText}>Buka Pengaturan</Text>
                   </Pressable>
                 </View>
@@ -383,7 +937,11 @@ export default function DashboardScreen() {
 
             {scannerState === 'ready' ? (
               <View style={styles.scannerBody}>
-                <View style={styles.cameraFrame}>
+                <View
+                  style={[
+                    styles.cameraFrame,
+                    { width: scannerFrameWidth, height: scannerFrameHeight },
+                  ]}>
                   <CameraView
                     style={styles.cameraView}
                     facing="back"
@@ -391,7 +949,12 @@ export default function DashboardScreen() {
                     onBarcodeScanned={isScannerLocked ? undefined : handleQrScanned}
                   />
                   <View pointerEvents="none" style={styles.cameraOverlay}>
-                    <View style={styles.cameraGuide} />
+                    <View
+                      style={[
+                        styles.cameraGuide,
+                        { width: scannerGuideSize, height: scannerGuideSize },
+                      ]}
+                    />
                   </View>
                 </View>
 
@@ -399,7 +962,9 @@ export default function DashboardScreen() {
                   QR yang valid akan langsung mengisi field URL di form tambah sistem.
                 </Text>
 
-                {scannerMessage ? <Text style={styles.scannerErrorText}>{scannerMessage}</Text> : null}
+                {scannerMessage ? (
+                  <Text style={styles.scannerErrorText}>{scannerMessage}</Text>
+                ) : null}
 
                 {isScannerLocked ? (
                   <Pressable style={styles.primaryButton} onPress={() => setIsScannerLocked(false)}>
@@ -425,9 +990,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingBottom: 24,
   },
-  headerBlock: {
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
     paddingTop: 8,
     paddingBottom: 20,
+  },
+  headerBlock: {
+    flex: 1,
     gap: 6,
   },
   overline: {
@@ -441,8 +1013,34 @@ const styles = StyleSheet.create({
     fontSize: 30,
     fontWeight: '800',
   },
+  pinningChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  pinningChipActive: {
+    borderColor: '#bfdbfe',
+    backgroundColor: '#dbeafe',
+  },
+  pinningChipDisabled: {
+    opacity: 0.6,
+  },
+  pinningChipText: {
+    color: '#334155',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  pinningChipTextActive: {
+    color: '#1d4ed8',
+  },
   scrollContent: {
-    paddingBottom: 32,
+    paddingBottom: 120,
   },
   loadingState: {
     flex: 1,
@@ -457,83 +1055,38 @@ const styles = StyleSheet.create({
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 16,
-  },
-  card: {
-    width: '47.5%',
-    minHeight: 170,
-    borderRadius: 24,
-    backgroundColor: '#ffffff',
-    padding: 18,
     justifyContent: 'space-between',
+    rowGap: 18,
+  },
+  systemTile: {
+    minHeight: 118,
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 12,
+  },
+  avatarShell: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
     shadowColor: '#0f172a',
-    shadowOpacity: 0.08,
+    shadowOpacity: 0.1,
     shadowRadius: 18,
     shadowOffset: {
       width: 0,
       height: 10,
     },
-    elevation: 3,
+    elevation: 4,
   },
-  addCard: {
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
-    borderColor: '#93c5fd',
-    backgroundColor: '#eff6ff',
-  },
-  addIconWrapper: {
-    width: 56,
-    height: 56,
-    borderRadius: 18,
-    backgroundColor: '#dbeafe',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  addCardTitle: {
-    color: '#1e3a8a',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  addCardDescription: {
-    color: '#1d4ed8',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  systemCardTopRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  deleteSystemButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 12,
-    backgroundColor: '#fee2e2',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  systemBadge: {
-    width: 58,
-    height: 58,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  systemBadgeText: {
+  avatarText: {
     color: '#ffffff',
-    fontSize: 18,
     fontWeight: '800',
   },
   systemName: {
     color: '#0f172a',
-    fontSize: 18,
+    fontSize: 14,
     fontWeight: '700',
-    lineHeight: 24,
-  },
-  systemUrl: {
-    color: '#64748b',
-    fontSize: 13,
+    lineHeight: 18,
+    textAlign: 'center',
   },
   emptyState: {
     marginTop: 24,
@@ -552,6 +1105,25 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
+  floatingAddButton: {
+    position: 'absolute',
+    right: 20,
+    bottom: 28,
+    width: 64,
+    height: 64,
+    borderRadius: 999,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#1d4ed8',
+    shadowOpacity: 0.3,
+    shadowRadius: 20,
+    shadowOffset: {
+      width: 0,
+      height: 12,
+    },
+    elevation: 8,
+  },
   modalOverlay: {
     flex: 1,
     justifyContent: 'flex-end',
@@ -559,6 +1131,104 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(15, 23, 42, 0.45)',
+  },
+  pinOverlay: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  pinCard: {
+    alignSelf: 'center',
+    borderRadius: 28,
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 20,
+    paddingVertical: 24,
+    gap: 16,
+    shadowColor: '#0f172a',
+    shadowOpacity: 0.12,
+    shadowRadius: 20,
+    shadowOffset: {
+      width: 0,
+      height: 12,
+    },
+    elevation: 10,
+  },
+  pinTitle: {
+    color: '#0f172a',
+    fontSize: 24,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  pinDescription: {
+    color: '#64748b',
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  pinValueSurface: {
+    minHeight: 58,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#dbeafe',
+    backgroundColor: '#f8fbff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+  },
+  pinValueText: {
+    color: '#0f172a',
+    fontSize: 28,
+    fontWeight: '800',
+    letterSpacing: 8,
+    textAlign: 'center',
+  },
+  pinPlaceholderText: {
+    color: '#94a3b8',
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  pinErrorText: {
+    color: '#dc2626',
+    fontSize: 13,
+    textAlign: 'center',
+  },
+  keypadRowsContainer: {
+    gap: 10,
+  },
+  keypadRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  keypadTile: {
+    flex: 1,
+    aspectRatio: 1,
+    maxHeight: 76,
+    borderRadius: 22,
+    backgroundColor: '#f8fafc',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  keypadUtilityTile: {
+    backgroundColor: '#eef2ff',
+  },
+  keypadDigit: {
+    color: '#0f172a',
+    fontSize: 28,
+    fontWeight: '700',
+  },
+  keypadUtilityText: {
+    color: '#334155',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  pinActionRow: {
+    flexDirection: 'row',
+    gap: 12,
   },
   modalCard: {
     borderTopLeftRadius: 28,
@@ -592,6 +1262,51 @@ const styles = StyleSheet.create({
     color: '#334155',
     fontSize: 14,
     fontWeight: '700',
+  },
+  iconPickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  iconPickerActions: {
+    flex: 1,
+    gap: 10,
+  },
+  iconPickerButton: {
+    minHeight: 46,
+    borderRadius: 14,
+    backgroundColor: '#dbeafe',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+  },
+  iconPickerButtonText: {
+    color: '#1d4ed8',
+    fontSize: 14,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  iconResetButton: {
+    minHeight: 42,
+    borderRadius: 14,
+    backgroundColor: '#fee2e2',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+  },
+  iconResetButtonText: {
+    color: '#dc2626',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  iconHelperText: {
+    color: '#64748b',
+    fontSize: 13,
+    lineHeight: 18,
   },
   scanTrigger: {
     flexDirection: 'row',
@@ -642,10 +1357,92 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   primaryButtonDisabled: {
-    opacity: 0.7,
+    opacity: 0.55,
   },
   primaryButtonText: {
     color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  actionOverlay: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  actionCard: {
+    alignSelf: 'center',
+    borderRadius: 28,
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 22,
+    paddingVertical: 26,
+    alignItems: 'center',
+    gap: 14,
+  },
+  actionTitle: {
+    color: '#0f172a',
+    fontSize: 24,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  actionUrl: {
+    color: '#64748b',
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  actionButtons: {
+    width: '100%',
+    gap: 12,
+    marginTop: 6,
+  },
+  actionPrimaryButton: {
+    width: '100%',
+    minHeight: 54,
+    borderRadius: 16,
+    backgroundColor: '#2563eb',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+  },
+  actionPrimaryButtonText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  actionSecondaryButton: {
+    width: '100%',
+    minHeight: 54,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#ffffff',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+  },
+  actionSecondaryButtonText: {
+    color: '#334155',
+    fontSize: 15,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  actionDeleteButton: {
+    width: '100%',
+    minHeight: 54,
+    borderRadius: 16,
+    backgroundColor: '#fee2e2',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+  },
+  actionDeleteButtonText: {
+    color: '#dc2626',
     fontSize: 15,
     fontWeight: '700',
   },
@@ -659,9 +1456,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
-    gap: 16,
+    gap: 12,
     paddingTop: 8,
     paddingBottom: 20,
+  },
+  scannerHeaderTextBlock: {
+    flex: 1,
+    paddingRight: 8,
   },
   scannerTitle: {
     color: '#f8fafc',
@@ -675,11 +1476,14 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   scannerCloseButton: {
+    flexShrink: 0,
+    minWidth: 78,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: '#334155',
     paddingHorizontal: 14,
     paddingVertical: 10,
+    alignItems: 'center',
   },
   scannerCloseText: {
     color: '#e2e8f0',
@@ -688,10 +1492,11 @@ const styles = StyleSheet.create({
   },
   scannerBody: {
     flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
     gap: 18,
   },
   cameraFrame: {
-    flex: 1,
     borderRadius: 28,
     overflow: 'hidden',
     backgroundColor: '#0f172a',
@@ -706,8 +1511,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(2, 6, 23, 0.22)',
   },
   cameraGuide: {
-    width: 230,
-    height: 230,
     borderRadius: 28,
     borderWidth: 3,
     borderColor: '#bfdbfe',
@@ -718,6 +1521,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     textAlign: 'center',
+    maxWidth: 360,
   },
   scannerCenteredState: {
     flex: 1,
@@ -755,3 +1559,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
 });
+
+
+

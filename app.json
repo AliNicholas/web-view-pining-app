@@ -18,6 +18,7 @@
       }
     },
     "android": {
+      "package": "com.nicholasali.asmdigitalapp",
       "permissions": [
         "CAMERA",
         "RECORD_AUDIO",
@@ -75,7 +76,6 @@
       "reactCompiler": true
     },
     "extra": {
-      "appPin": "",
       "router": {},
       "eas": {
         "projectId": "1e414c42-2292-4244-9231-516eb4ebd63c"

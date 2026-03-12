@@ -34,12 +34,13 @@ export async function getStoredSystemById(id: string) {
   return systems.find((system) => system.id === id) ?? null;
 }
 
-export function createSystemItem(name: string, url: string): SystemItem {
+export function createSystemItem(name: string, url: string, iconDataUri?: string | null): SystemItem {
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: name.trim(),
     url: normalizeSystemUrl(url),
     createdAt: new Date().toISOString(),
+    iconDataUri: iconDataUri ?? null,
   };
 }
 
@@ -139,6 +140,7 @@ function isSystemItem(value: unknown): value is SystemItem {
     typeof item.id === 'string' &&
     typeof item.name === 'string' &&
     typeof item.url === 'string' &&
-    typeof item.createdAt === 'string'
+    typeof item.createdAt === 'string' &&
+    (typeof item.iconDataUri === 'string' || item.iconDataUri == null)
   );
 }
