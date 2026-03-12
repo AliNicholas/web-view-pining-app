@@ -2,13 +2,14 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Camera, CameraView } from 'expo-camera';
 import Constants from 'expo-constants';
 import * as ImagePicker from 'expo-image-picker';
-import { Stack, useRouter } from 'expo-router';
-import { startTransition, useEffect, useRef, useState } from 'react';
+import { useRouter } from 'expo-router';
+import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   AppState,
   Image,
+  InteractionManager,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -21,6 +22,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import {
@@ -32,12 +34,14 @@ import {
   normalizeSystemUrl,
   saveStoredSystems,
 } from '@/lib/system-storage';
+import { consumePendingDashboardError } from '@/lib/dashboard-error-store';
 import {
   getScreenPinningStateAsync,
   startScreenPinningAsync,
   stopScreenPinningAsync,
   type ScreenPinningState,
 } from '@/modules/expo-screen-pinning';
+import { type AppThemeColors, useAppTheme } from '@/lib/app-theme';
 import type { SystemItem } from '@/types/system';
 
 type ScannerState = 'idle' | 'checking' | 'ready' | 'blocked';
@@ -74,6 +78,14 @@ const PIN_KEYPAD_ROWS = [
   ['clear', '0', 'backspace'],
 ] as const;
 
+const SCREEN_PINNING_RETRY_DELAYS_MS = [160, 320, 520] as const;
+
+function wait(milliseconds: number) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
+
 function SystemAvatar({ name, seed, iconDataUri, size, textSize }: SystemAvatarProps) {
   const borderRadius = Math.max(20, Math.round(size * 0.33));
 
@@ -105,6 +117,8 @@ function SystemAvatar({ name, seed, iconDataUri, size, textSize }: SystemAvatarP
 
 export default function DashboardScreen() {
   const router = useRouter();
+  const { colors } = useAppTheme();
+  const themedStyles = createThemeStyles(colors);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const longPressSystemIdRef = useRef<string | null>(null);
   const [systems, setSystems] = useState<SystemItem[]>([]);
@@ -127,9 +141,17 @@ export default function DashboardScreen() {
     Platform.OS === 'android' ? 'none' : 'unsupported'
   );
   const [isScreenPinningBusy, setIsScreenPinningBusy] = useState(false);
+  const [dashboardErrorModal, setDashboardErrorModal] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
 
-  const isCompactGrid = screenWidth < 380;
-  const systemTileWidth = isCompactGrid ? '47%' : '30.5%';
+  const gridColumns = screenWidth >= 520 ? 4 : screenWidth >= 360 ? 3 : 2;
+  const gridGap = screenWidth >= 520 ? 20 : 16;
+  const gridContentWidth = Math.max(screenWidth - 40, 0);
+  const systemTileWidth = Math.floor(
+    (gridContentWidth - gridGap * (gridColumns - 1)) / gridColumns
+  );
   const modalWidth = Math.min(screenWidth - 32, 368);
   const scannerFrameWidth = Math.min(screenWidth - 40, 420);
   const scannerFrameHeight = Math.max(
@@ -206,6 +228,15 @@ export default function DashboardScreen() {
     };
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      const nextError = consumePendingDashboardError();
+      if (nextError) {
+        setDashboardErrorModal(nextError);
+      }
+    }, [])
+  );
+
   function showCreateDialog() {
     setEditingSystem(null);
     setForm(EMPTY_FORM);
@@ -245,6 +276,10 @@ export default function DashboardScreen() {
     setAdminPinError(null);
   }
 
+  function closeDashboardErrorModal() {
+    setDashboardErrorModal(null);
+  }
+
   function requestAdminAccess(action: AdminAction) {
     if (!ADMIN_PIN) {
       Alert.alert(
@@ -282,6 +317,28 @@ export default function DashboardScreen() {
     showSystemActions(action.system);
   }
 
+  async function resolveScreenPinningState(targetMode: 'start' | 'stop') {
+    let nextState = await getScreenPinningStateAsync();
+    const reachedTarget =
+      targetMode === 'start' ? nextState !== 'none' : nextState === 'none';
+
+    if (reachedTarget) {
+      return nextState;
+    }
+
+    for (const delayMs of SCREEN_PINNING_RETRY_DELAYS_MS) {
+      await wait(delayMs);
+      nextState = await getScreenPinningStateAsync();
+
+      const settled = targetMode === 'start' ? nextState !== 'none' : nextState === 'none';
+      if (settled) {
+        return nextState;
+      }
+    }
+
+    return nextState;
+  }
+
   async function handleToggleScreenPinning(mode: 'start' | 'stop') {
     if (Platform.OS !== 'android') {
       Alert.alert('Fitur Android', 'Sematkan aplikasi hanya tersedia di perangkat Android.');
@@ -293,7 +350,7 @@ export default function DashboardScreen() {
     try {
       if (mode === 'start') {
         await startScreenPinningAsync();
-        const nextState = await getScreenPinningStateAsync();
+        const nextState = await resolveScreenPinningState('start');
         setScreenPinningState(nextState);
 
         if (nextState === 'none') {
@@ -307,7 +364,7 @@ export default function DashboardScreen() {
       }
 
       await stopScreenPinningAsync();
-      const nextState = await getScreenPinningStateAsync();
+      const nextState = await resolveScreenPinningState('stop');
       setScreenPinningState(nextState);
     } catch {
       Alert.alert(
@@ -331,7 +388,6 @@ export default function DashboardScreen() {
       return `${current}${digit}`;
     });
   }
-
   function handleAdminPinBackspace() {
     setAdminPinError(null);
     setAdminPinValue((current) => current.slice(0, -1));
@@ -355,6 +411,16 @@ export default function DashboardScreen() {
 
     const action = pendingAdminAction;
     closeAdminPinDialog();
+
+    if (action.type === 'screen-pinning') {
+      InteractionManager.runAfterInteractions(() => {
+        setTimeout(() => {
+          runAdminAction(action);
+        }, 120);
+      });
+      return;
+    }
+
     runAdminAction(action);
   }
 
@@ -570,56 +636,20 @@ export default function DashboardScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
-      <Stack.Screen options={{ title: 'Dashboard' }} />
-      <View style={styles.screen}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerBlock}>
-            <Text style={styles.overline}>ASM DIGITAL</Text>
-            <Text style={styles.title}>Dashboard Sistem</Text>
-          </View>
-
-          {Platform.OS === 'android' ? (
-            <Pressable
-              disabled={isScreenPinningBusy}
-              style={[
-                styles.pinningChip,
-                isScreenPinned && styles.pinningChipActive,
-                isScreenPinningBusy && styles.pinningChipDisabled,
-              ]}
-              onPress={() =>
-                requestAdminAccess({
-                  type: 'screen-pinning',
-                  mode: isScreenPinned ? 'stop' : 'start',
-                })
-              }>
-              <MaterialCommunityIcons
-                name={isScreenPinned ? 'pin-off-outline' : 'pin-outline'}
-                size={18}
-                color={isScreenPinned ? '#1d4ed8' : '#334155'}
-              />
-              <Text
-                style={[
-                  styles.pinningChipText,
-                  isScreenPinned && styles.pinningChipTextActive,
-                ]}>
-                {isScreenPinningBusy ? 'Memproses' : isScreenPinned ? 'Lepas' : 'Sematkan'}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
+    <SafeAreaView style={[styles.safeArea, themedStyles.safeArea]} edges={['left', 'right', 'bottom']}>
+      <View style={[styles.screen, themedStyles.screen]}>
 
         {isLoading ? (
           <View style={styles.loadingState}>
-            <ActivityIndicator size="large" color="#2563eb" />
-            <Text style={styles.loadingText}>Memuat daftar sistem...</Text>
+            <ActivityIndicator size="large" color={colors.accent} />
+            <Text style={[styles.loadingText, themedStyles.loadingText]}>Memuat daftar sistem...</Text>
           </View>
         ) : (
           <ScrollView
             contentContainerStyle={styles.scrollContent}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}>
-            <View style={styles.grid}>
+            <View style={[styles.grid, { columnGap: gridGap, rowGap: 22 }]}>
               {systems.map((system) => (
                 <Pressable
                   key={system.id}
@@ -633,7 +663,7 @@ export default function DashboardScreen() {
                     iconDataUri={system.iconDataUri}
                     size={72}
                   />
-                  <Text numberOfLines={2} style={styles.systemName}>
+                  <Text numberOfLines={2} style={[styles.systemName, themedStyles.systemName]}>
                     {system.name}
                   </Text>
                 </Pressable>
@@ -641,9 +671,9 @@ export default function DashboardScreen() {
             </View>
 
             {systems.length === 0 ? (
-              <View style={styles.emptyState}>
-                <Text style={styles.emptyTitle}>Belum ada sistem tersimpan</Text>
-                <Text style={styles.emptyDescription}>
+              <View style={[styles.emptyState, themedStyles.emptyState]}>
+                <Text style={[styles.emptyTitle, themedStyles.emptyTitle]}>Belum ada sistem tersimpan</Text>
+                <Text style={[styles.emptyDescription, themedStyles.emptyDescription]}>
                   Tekan tombol plus di kanan bawah lalu masukkan PIN admin untuk menambahkan sistem.
                 </Text>
               </View>
@@ -651,11 +681,75 @@ export default function DashboardScreen() {
           </ScrollView>
         )}
 
+        {Platform.OS === 'android' ? (
+          <Pressable
+            disabled={isScreenPinningBusy}
+            style={[
+              styles.floatingPinButton,
+              themedStyles.floatingPinButton,
+              isScreenPinned && styles.floatingPinButtonActive,
+              isScreenPinned && themedStyles.floatingPinButtonActive,
+              isScreenPinningBusy && styles.floatingActionDisabled,
+            ]}
+            onPress={() =>
+              requestAdminAccess({
+                type: 'screen-pinning',
+                mode: isScreenPinned ? 'stop' : 'start',
+              })
+            }>
+            <MaterialCommunityIcons
+              name={isScreenPinned ? 'pin-off-outline' : 'pin-outline'}
+              size={24}
+              color={isScreenPinned ? colors.accentContrast : colors.accent}
+            />
+          </Pressable>
+        ) : null}
+
         <Pressable
-          style={styles.floatingAddButton}
+          style={[styles.floatingAddButton, themedStyles.floatingAddButton]}
           onPress={() => requestAdminAccess({ type: 'create-system' })}>
-          <MaterialCommunityIcons name="plus" size={30} color="#ffffff" />
+          <MaterialCommunityIcons name="plus" size={30} color={colors.accentContrast} />
         </Pressable>
+
+        <Modal
+          animationType="fade"
+          transparent
+          visible={Boolean(dashboardErrorModal)}
+          onRequestClose={closeDashboardErrorModal}>
+          <View style={styles.pinOverlay}>
+            <Pressable
+              style={[styles.modalBackdrop, themedStyles.modalBackdrop]}
+              onPress={closeDashboardErrorModal}
+            />
+            {dashboardErrorModal ? (
+              <View
+                style={[
+                  styles.dashboardErrorCard,
+                  themedStyles.dashboardErrorCard,
+                  { width: modalWidth },
+                ]}>
+                <View style={[styles.dashboardErrorIcon, themedStyles.dashboardErrorIcon]}>
+                  <MaterialCommunityIcons
+                    name="alert-circle-outline"
+                    size={28}
+                    color={colors.destructive}
+                  />
+                </View>
+                <Text style={[styles.dashboardErrorTitle, themedStyles.dashboardErrorTitle]}>
+                  {dashboardErrorModal.title}
+                </Text>
+                <Text style={[styles.dashboardErrorBody, themedStyles.dashboardErrorBody]}>
+                  {dashboardErrorModal.message}
+                </Text>
+                <Pressable
+                  style={[styles.dashboardErrorButton, themedStyles.dashboardErrorButton]}
+                  onPress={closeDashboardErrorModal}>
+                  <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>Tutup</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        </Modal>
 
         <Modal
           animationType="fade"
@@ -663,20 +757,20 @@ export default function DashboardScreen() {
           visible={isAdminPinVisible}
           onRequestClose={closeAdminPinDialog}>
           <View style={styles.pinOverlay}>
-            <Pressable style={styles.modalBackdrop} onPress={closeAdminPinDialog} />
-            <View style={[styles.pinCard, { width: modalWidth }]}>
-              <Text style={styles.pinTitle}>PIN Admin</Text>
-              <Text style={styles.pinDescription}>
+            <Pressable style={[styles.modalBackdrop, themedStyles.modalBackdrop]} onPress={closeAdminPinDialog} />
+            <View style={[styles.pinCard, themedStyles.pinCard, { width: modalWidth }]}>
+              <Text style={[styles.pinTitle, themedStyles.pinTitle]}>PIN Admin</Text>
+              <Text style={[styles.pinDescription, themedStyles.pinDescription]}>
                 Masukkan PIN admin untuk membuka fitur admin dashboard.
               </Text>
 
-              <View style={styles.pinValueSurface}>
-                <Text style={adminPinValue ? styles.pinValueText : styles.pinPlaceholderText}>
-                  {adminPinValue ? '•'.repeat(adminPinValue.length) : 'Masukkan PIN'}
+              <View style={[styles.pinValueSurface, themedStyles.pinValueSurface]}>
+                <Text style={adminPinValue ? [styles.pinValueText, themedStyles.pinValueText] : [styles.pinPlaceholderText, themedStyles.pinPlaceholderText]}>
+                  {adminPinValue || 'Masukkan PIN'}
                 </Text>
               </View>
 
-              {adminPinError ? <Text style={styles.pinErrorText}>{adminPinError}</Text> : null}
+              {adminPinError ? <Text style={[styles.pinErrorText, themedStyles.pinErrorText]}>{adminPinError}</Text> : null}
 
               <View style={styles.keypadRowsContainer}>
                 {PIN_KEYPAD_ROWS.map((row, rowIndex) => (
@@ -686,9 +780,11 @@ export default function DashboardScreen() {
                         return (
                           <Pressable
                             key={key}
-                            style={[styles.keypadTile, styles.keypadUtilityTile]}
+                            style={[styles.keypadTile, themedStyles.keypadTile, styles.keypadUtilityTile, themedStyles.keypadUtilityTile]}
                             onPress={handleAdminPinClear}>
-                            <Text style={styles.keypadUtilityText}>C</Text>
+                            <Text style={[styles.keypadUtilityText, themedStyles.keypadUtilityText]}>
+                              Reset
+                            </Text>
                           </Pressable>
                         );
                       }
@@ -697,12 +793,12 @@ export default function DashboardScreen() {
                         return (
                           <Pressable
                             key={key}
-                            style={[styles.keypadTile, styles.keypadUtilityTile]}
+                            style={[styles.keypadTile, themedStyles.keypadTile, styles.keypadUtilityTile, themedStyles.keypadUtilityTile]}
                             onPress={handleAdminPinBackspace}>
                             <MaterialCommunityIcons
                               name="backspace-outline"
                               size={22}
-                              color="#334155"
+                              color={colors.textMuted}
                             />
                           </Pressable>
                         );
@@ -711,9 +807,9 @@ export default function DashboardScreen() {
                       return (
                         <Pressable
                           key={key}
-                          style={styles.keypadTile}
+                          style={[styles.keypadTile, themedStyles.keypadTile]}
                           onPress={() => handleAdminPinDigit(key)}>
-                          <Text style={styles.keypadDigit}>{key}</Text>
+                          <Text style={[styles.keypadDigit, themedStyles.keypadDigit]}>{key}</Text>
                         </Pressable>
                       );
                     })}
@@ -722,17 +818,17 @@ export default function DashboardScreen() {
               </View>
 
               <View style={styles.pinActionRow}>
-                <Pressable style={styles.secondaryButton} onPress={closeAdminPinDialog}>
-                  <Text style={styles.secondaryButtonText}>Batal</Text>
+                <Pressable style={[styles.secondaryButton, themedStyles.secondaryButton]} onPress={closeAdminPinDialog}>
+                  <Text style={[styles.secondaryButtonText, themedStyles.secondaryButtonText]}>Batal</Text>
                 </Pressable>
                 <Pressable
                   style={[
-                    styles.primaryButton,
+                    styles.primaryButton, themedStyles.primaryButton,
                     adminPinValue.length === 0 && styles.primaryButtonDisabled,
                   ]}
                   disabled={adminPinValue.length === 0}
                   onPress={handleSubmitAdminPin}>
-                  <Text style={styles.primaryButtonText}>Buka</Text>
+                  <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>Buka</Text>
                 </Pressable>
               </View>
             </View>
@@ -745,101 +841,106 @@ export default function DashboardScreen() {
           visible={isDialogVisible}
           onRequestClose={closeDialog}>
           <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={Platform.OS === 'ios' ? 24 : 0}
             style={styles.modalOverlay}>
-            <Pressable style={styles.modalBackdrop} onPress={closeDialog} />
-            <View style={[styles.modalCard, { width: modalWidth, alignSelf: 'center' }]}>
-              <Text style={styles.modalTitle}>
-                {editingSystem ? 'Edit Sistem' : 'Tambah Sistem'}
-              </Text>
-              <Text style={styles.modalDescription}>
-                Isi nama sistem, URL lengkap, lalu pilih ikon dari galeri jika dibutuhkan.
-              </Text>
+            <Pressable style={[styles.modalBackdrop, themedStyles.modalBackdrop]} onPress={closeDialog} />
+            <ScrollView
+              bounces={false}
+              contentContainerStyle={styles.modalContentShell}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}>
+              <View
+                style={[styles.modalCard, themedStyles.modalCard, { width: modalWidth, alignSelf: 'center' }]}>
+                <Text style={[styles.modalTitle, themedStyles.modalTitle]}>
+                  {editingSystem ? 'Edit Sistem' : 'Tambah Sistem'}
+                </Text>
 
-              <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Icon sistem</Text>
-                <View style={styles.iconPickerRow}>
-                  <SystemAvatar
-                    name={form.name || 'Web System'}
-                    seed={editingSystem?.id ?? (form.url || 'preview-system')}
-                    iconDataUri={form.iconDataUri}
-                    size={72}
-                  />
-                  <View style={styles.iconPickerActions}>
-                    <Pressable style={styles.iconPickerButton} onPress={handlePickIcon}>
-                      <MaterialCommunityIcons name="image-plus" size={18} color="#1d4ed8" />
-                      <Text style={styles.iconPickerButtonText}>
-                        {isPickingIcon ? 'Membuka galeri...' : 'Upload Icon'}
-                      </Text>
-                    </Pressable>
-                    {form.iconDataUri ? (
-                      <Pressable
-                        style={styles.iconResetButton}
-                        onPress={() => setForm((current) => ({ ...current, iconDataUri: null }))}>
-                        <MaterialCommunityIcons
-                          name="trash-can-outline"
-                          size={16}
-                          color="#dc2626"
-                        />
-                        <Text style={styles.iconResetButtonText}>Hapus Icon</Text>
+                <View style={styles.fieldGroup}>
+                  <Text style={[styles.fieldLabel, themedStyles.fieldLabel]}>Icon sistem</Text>
+                  <View style={styles.iconPickerRow}>
+                    <SystemAvatar
+                      name={form.name || 'Web System'}
+                      seed={editingSystem?.id ?? (form.url || 'preview-system')}
+                      iconDataUri={form.iconDataUri}
+                      size={72}
+                    />
+                    <View style={styles.iconPickerActions}>
+                      <Pressable style={[styles.iconPickerButton, themedStyles.iconPickerButton]} onPress={handlePickIcon}>
+                        <MaterialCommunityIcons name="image-plus" size={18} color={colors.accent} />
+                        <Text style={[styles.iconPickerButtonText, themedStyles.iconPickerButtonText]}>
+                          {isPickingIcon ? 'Membuka galeri...' : 'Upload Icon'}
+                        </Text>
                       </Pressable>
-                    ) : (
-                      <Text style={styles.iconHelperText}>
-                        Pilih gambar persegi agar ikon lebih rapi.
-                      </Text>
-                    )}
+                      {form.iconDataUri ? (
+                        <Pressable
+                          style={[styles.iconResetButton, themedStyles.iconResetButton]}
+                          onPress={() => setForm((current) => ({ ...current, iconDataUri: null }))}>
+                          <MaterialCommunityIcons
+                            name="trash-can-outline"
+                            size={16}
+                            color={colors.destructive}
+                          />
+                          <Text style={[styles.iconResetButtonText, themedStyles.iconResetButtonText]}>Hapus Icon</Text>
+                        </Pressable>
+                      ) : (
+                        <Text style={[styles.iconHelperText, themedStyles.iconHelperText]}>
+                          Pilih gambar persegi agar ikon lebih rapi.
+                        </Text>
+                      )}
+                    </View>
                   </View>
                 </View>
-              </View>
 
-              <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Nama sistem</Text>
-                <TextInput
-                  placeholder="Contoh: ERP Gudang"
-                  placeholderTextColor="#94a3b8"
-                  style={styles.input}
-                  value={form.name}
-                  onChangeText={(name) => setForm((current) => ({ ...current, name }))}
-                  returnKeyType="next"
-                />
-              </View>
+                <View style={styles.fieldGroup}>
+                  <Text style={[styles.fieldLabel, themedStyles.fieldLabel]}>Nama sistem</Text>
+                  <TextInput
+                    placeholder="Contoh: ERP Gudang"
+                    placeholderTextColor={colors.textSoft}
+                    style={[styles.input, themedStyles.input]}
+                    value={form.name}
+                    onChangeText={(name) => setForm((current) => ({ ...current, name }))}
+                    returnKeyType="next"
+                  />
+                </View>
 
-              <View style={styles.fieldGroup}>
-                <View style={styles.fieldHeaderRow}>
-                  <Text style={styles.fieldLabel}>URL WebView</Text>
-                  <Pressable style={styles.scanTrigger} onPress={openScanner}>
-                    <MaterialCommunityIcons name="qrcode-scan" size={16} color="#1d4ed8" />
-                    <Text style={styles.scanTriggerText}>Scan QR</Text>
+                <View style={styles.fieldGroup}>
+                  <View style={styles.fieldHeaderRow}>
+                    <Text style={[styles.fieldLabel, themedStyles.fieldLabel]}>URL WebView</Text>
+                    <Pressable style={[styles.scanTrigger, themedStyles.scanTrigger]} onPress={openScanner}>
+                      <MaterialCommunityIcons name="qrcode-scan" size={16} color={colors.accent} />
+                      <Text style={[styles.scanTriggerText, themedStyles.scanTriggerText]}>Scan QR</Text>
+                    </Pressable>
+                  </View>
+                  <TextInput
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    placeholder="https://erp.perusahaan.com"
+                    placeholderTextColor={colors.textSoft}
+                    style={[styles.input, themedStyles.input]}
+                    value={form.url}
+                    onChangeText={(url) => setForm((current) => ({ ...current, url }))}
+                    returnKeyType="done"
+                    onSubmitEditing={handleSaveSystem}
+                  />
+                </View>
+
+                <View style={styles.modalActions}>
+                  <Pressable style={[styles.secondaryButton, themedStyles.secondaryButton]} onPress={closeDialog}>
+                    <Text style={[styles.secondaryButtonText, themedStyles.secondaryButtonText]}>Batal</Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={isSaving}
+                    style={[styles.primaryButton, themedStyles.primaryButton, isSaving && styles.primaryButtonDisabled]}
+                    onPress={handleSaveSystem}>
+                    <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>
+                      {isSaving ? 'Menyimpan...' : editingSystem ? 'Simpan Perubahan' : 'Simpan'}
+                    </Text>
                   </Pressable>
                 </View>
-                <TextInput
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="url"
-                  placeholder="https://erp.perusahaan.com"
-                  placeholderTextColor="#94a3b8"
-                  style={styles.input}
-                  value={form.url}
-                  onChangeText={(url) => setForm((current) => ({ ...current, url }))}
-                  returnKeyType="done"
-                  onSubmitEditing={handleSaveSystem}
-                />
               </View>
-
-              <View style={styles.modalActions}>
-                <Pressable style={styles.secondaryButton} onPress={closeDialog}>
-                  <Text style={styles.secondaryButtonText}>Batal</Text>
-                </Pressable>
-                <Pressable
-                  disabled={isSaving}
-                  style={[styles.primaryButton, isSaving && styles.primaryButtonDisabled]}
-                  onPress={handleSaveSystem}>
-                  <Text style={styles.primaryButtonText}>
-                    {isSaving ? 'Menyimpan...' : editingSystem ? 'Simpan Perubahan' : 'Simpan'}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
+            </ScrollView>
           </KeyboardAvoidingView>
         </Modal>
 
@@ -849,35 +950,50 @@ export default function DashboardScreen() {
           visible={Boolean(selectedSystem)}
           onRequestClose={closeSystemActions}>
           <View style={styles.actionOverlay}>
-            <Pressable style={styles.modalBackdrop} onPress={closeSystemActions} />
+            <Pressable style={[styles.modalBackdrop, themedStyles.modalBackdrop]} onPress={closeSystemActions} />
             {selectedSystem ? (
-              <View style={[styles.actionCard, { width: modalWidth }]}>
+              <View style={[styles.actionCard, themedStyles.actionCard, { width: modalWidth }]}>
+                <View style={[styles.actionHeaderBadge, themedStyles.actionHeaderBadge]}>
+                  <MaterialCommunityIcons name="dots-grid" size={14} color={colors.accent} />
+                  <Text style={[styles.actionHeaderBadgeText, themedStyles.actionHeaderBadgeText]}>
+                    Kelola Sistem
+                  </Text>
+                </View>
                 <SystemAvatar
                   name={selectedSystem.name}
                   seed={selectedSystem.id}
                   iconDataUri={selectedSystem.iconDataUri}
-                  size={84}
+                  size={92}
                 />
-                <Text style={styles.actionTitle}>{selectedSystem.name}</Text>
-                <Text numberOfLines={2} style={styles.actionUrl}>
-                  {selectedSystem.url.replace(/^https?:\/\//, '')}
-                </Text>
+                <Text style={[styles.actionTitle, themedStyles.actionTitle]}>{selectedSystem.name}</Text>
+                <View style={[styles.actionUrlChip, themedStyles.actionUrlChip]}>
+                  <MaterialCommunityIcons name="web" size={16} color={colors.textMuted} />
+                  <Text numberOfLines={2} style={[styles.actionUrlChipText, themedStyles.actionUrlChipText]}>
+                    {selectedSystem.url.replace(/^https?:\/\//, '')}
+                  </Text>
+                </View>
 
-                <View style={styles.actionButtons}>
+                <View style={[styles.actionDivider, themedStyles.actionDivider]} />
+
+                <View style={styles.actionButtonRow}>
                   <Pressable
-                    style={styles.actionPrimaryButton}
-                    onPress={() => handleOpenSystem(selectedSystem)}>
-                    <MaterialCommunityIcons name="open-in-app" size={18} color="#ffffff" />
-                    <Text style={styles.actionPrimaryButtonText}>Masuk Sistem</Text>
-                  </Pressable>
-                  <Pressable
-                    style={styles.actionSecondaryButton}
+                    style={[
+                      styles.actionSecondaryButton,
+                      styles.actionButtonHalf,
+                      themedStyles.actionSecondaryButton,
+                    ]}
                     onPress={() => openEditDialog(selectedSystem)}>
-                    <MaterialCommunityIcons name="pencil-outline" size={18} color="#334155" />
-                    <Text style={styles.actionSecondaryButtonText}>Edit Sistem</Text>
+                    <MaterialCommunityIcons name="pencil-outline" size={18} color={colors.textMuted} />
+                    <Text style={[styles.actionSecondaryButtonText, themedStyles.actionSecondaryButtonText]}>
+                      Edit Sistem
+                    </Text>
                   </Pressable>
                   <Pressable
-                    style={styles.actionDeleteButton}
+                    style={[
+                      styles.actionDeleteButton,
+                      styles.actionButtonHalf,
+                      themedStyles.actionDeleteButton,
+                    ]}
                     onPress={() => {
                       closeSystemActions();
                       confirmDeleteSystem(selectedSystem);
@@ -885,9 +1001,11 @@ export default function DashboardScreen() {
                     <MaterialCommunityIcons
                       name="trash-can-outline"
                       size={18}
-                      color="#dc2626"
+                      color={colors.destructive}
                     />
-                    <Text style={styles.actionDeleteButtonText}>Hapus</Text>
+                    <Text style={[styles.actionDeleteButtonText, themedStyles.actionDeleteButtonText]}>
+                      Hapus
+                    </Text>
                   </Pressable>
                 </View>
               </View>
@@ -896,40 +1014,40 @@ export default function DashboardScreen() {
         </Modal>
 
         <Modal animationType="slide" visible={isScannerVisible} onRequestClose={closeScanner}>
-          <SafeAreaView style={styles.scannerScreen} edges={['top', 'right', 'bottom', 'left']}>
+          <SafeAreaView style={[styles.scannerScreen, themedStyles.scannerScreen]} edges={['top', 'right', 'bottom', 'left']}>
             <View style={styles.scannerHeader}>
               <View style={styles.scannerHeaderTextBlock}>
-                <Text style={styles.scannerTitle}>Scan QR URL</Text>
-                <Text style={styles.scannerSubtitle}>
+                <Text style={[styles.scannerTitle, themedStyles.scannerTitle]}>Scan QR URL</Text>
+                <Text style={[styles.scannerSubtitle, themedStyles.scannerSubtitle]}>
                   Arahkan kamera ke QR yang berisi tautan sistem.
                 </Text>
               </View>
-              <Pressable style={styles.scannerCloseButton} onPress={closeScanner}>
-                <Text style={styles.scannerCloseText}>Tutup</Text>
+              <Pressable style={[styles.scannerCloseButton, themedStyles.scannerCloseButton]} onPress={closeScanner}>
+                <Text style={[styles.scannerCloseText, themedStyles.scannerCloseText]}>Tutup</Text>
               </Pressable>
             </View>
 
             {scannerState === 'checking' ? (
               <View style={styles.scannerCenteredState}>
-                <ActivityIndicator size="large" color="#60a5fa" />
-                <Text style={styles.scannerHelperText}>Menyiapkan akses kamera...</Text>
+                <ActivityIndicator size="large" color={colors.accent} />
+                <Text style={[styles.scannerHelperText, themedStyles.scannerHelperText]}>Menyiapkan akses kamera...</Text>
               </View>
             ) : null}
 
             {scannerState === 'blocked' ? (
               <View style={styles.scannerCenteredState}>
-                <Text style={styles.scannerErrorTitle}>Kamera belum tersedia</Text>
-                <Text style={styles.scannerErrorText}>
+                <Text style={[styles.scannerErrorTitle, themedStyles.scannerErrorTitle]}>Kamera belum tersedia</Text>
+                <Text style={[styles.scannerErrorText, themedStyles.scannerErrorText]}>
                   {scannerMessage ?? 'Izin kamera belum diberikan untuk scan QR.'}
                 </Text>
                 <View style={styles.scannerButtonStack}>
-                  <Pressable style={styles.primaryButton} onPress={openScanner}>
-                    <Text style={styles.primaryButtonText}>Coba Lagi</Text>
+                  <Pressable style={[styles.primaryButton, themedStyles.primaryButton]} onPress={openScanner}>
+                    <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>Coba Lagi</Text>
                   </Pressable>
                   <Pressable
-                    style={styles.secondaryWideButton}
+                    style={[styles.secondaryWideButton, themedStyles.secondaryWideButton]}
                     onPress={() => Linking.openSettings()}>
-                    <Text style={styles.secondaryWideButtonText}>Buka Pengaturan</Text>
+                    <Text style={[styles.secondaryWideButtonText, themedStyles.secondaryWideButtonText]}>Buka Pengaturan</Text>
                   </Pressable>
                 </View>
               </View>
@@ -948,27 +1066,27 @@ export default function DashboardScreen() {
                     barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
                     onBarcodeScanned={isScannerLocked ? undefined : handleQrScanned}
                   />
-                  <View pointerEvents="none" style={styles.cameraOverlay}>
+                  <View pointerEvents="none" style={[styles.cameraOverlay, themedStyles.cameraOverlay]}>
                     <View
                       style={[
-                        styles.cameraGuide,
+                        styles.cameraGuide, themedStyles.cameraGuide,
                         { width: scannerGuideSize, height: scannerGuideSize },
                       ]}
                     />
                   </View>
                 </View>
 
-                <Text style={styles.scannerHelperText}>
+                <Text style={[styles.scannerHelperText, themedStyles.scannerHelperText]}>
                   QR yang valid akan langsung mengisi field URL di form tambah sistem.
                 </Text>
 
                 {scannerMessage ? (
-                  <Text style={styles.scannerErrorText}>{scannerMessage}</Text>
+                  <Text style={[styles.scannerErrorText, themedStyles.scannerErrorText]}>{scannerMessage}</Text>
                 ) : null}
 
                 {isScannerLocked ? (
-                  <Pressable style={styles.primaryButton} onPress={() => setIsScannerLocked(false)}>
-                    <Text style={styles.primaryButtonText}>Scan Ulang</Text>
+                  <Pressable style={[styles.primaryButton, themedStyles.primaryButton]} onPress={() => setIsScannerLocked(false)}>
+                    <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>Scan Ulang</Text>
                   </Pressable>
                 ) : null}
               </View>
@@ -988,12 +1106,14 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     paddingHorizontal: 20,
+    paddingTop: 10,
     paddingBottom: 24,
   },
+
   headerRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-start',
     gap: 12,
     paddingTop: 8,
     paddingBottom: 20,
@@ -1040,7 +1160,7 @@ const styles = StyleSheet.create({
     color: '#1d4ed8',
   },
   scrollContent: {
-    paddingBottom: 120,
+    paddingBottom: 196,
   },
   loadingState: {
     flex: 1,
@@ -1055,7 +1175,7 @@ const styles = StyleSheet.create({
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-start',
     rowGap: 18,
   },
   systemTile: {
@@ -1105,6 +1225,34 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
+  floatingPinButton: {
+    position: 'absolute',
+    right: 24,
+    bottom: 108,
+    width: 56,
+    height: 56,
+    borderRadius: 999,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#1d4ed8',
+    shadowOpacity: 0.18,
+    shadowRadius: 18,
+    shadowOffset: {
+      width: 0,
+      height: 10,
+    },
+    elevation: 7,
+  },
+  floatingPinButtonActive: {
+    backgroundColor: '#1d4ed8',
+    borderColor: '#1d4ed8',
+  },
+  floatingActionDisabled: {
+    opacity: 0.58,
+  },
   floatingAddButton: {
     position: 'absolute',
     right: 20,
@@ -1126,7 +1274,13 @@ const styles = StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
+  },
+  modalContentShell: {
+    flexGrow: 1,
     justifyContent: 'flex-end',
+    paddingHorizontal: 16,
+    paddingTop: 32,
+    paddingBottom: 24,
   },
   modalBackdrop: {
     ...StyleSheet.absoluteFillObject,
@@ -1153,6 +1307,51 @@ const styles = StyleSheet.create({
       height: 12,
     },
     elevation: 10,
+  },
+  dashboardErrorCard: {
+    alignSelf: 'center',
+    alignItems: 'center',
+    borderRadius: 28,
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 24,
+    paddingVertical: 24,
+    gap: 14,
+    shadowColor: '#0f172a',
+    shadowOpacity: 0.16,
+    shadowRadius: 22,
+    shadowOffset: {
+      width: 0,
+      height: 14,
+    },
+    elevation: 12,
+  },
+  dashboardErrorIcon: {
+    width: 58,
+    height: 58,
+    borderRadius: 18,
+    backgroundColor: '#fee2e2',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dashboardErrorTitle: {
+    color: '#0f172a',
+    fontSize: 24,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  dashboardErrorBody: {
+    color: '#64748b',
+    fontSize: 14,
+    lineHeight: 21,
+    textAlign: 'center',
+  },
+  dashboardErrorButton: {
+    alignSelf: 'stretch',
+    borderRadius: 16,
+    backgroundColor: '#2563eb',
+    paddingVertical: 14,
+    alignItems: 'center',
+    marginTop: 4,
   },
   pinTitle: {
     color: '#0f172a',
@@ -1199,7 +1398,7 @@ const styles = StyleSheet.create({
   },
   keypadRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-start',
     gap: 10,
   },
   keypadTile: {
@@ -1226,13 +1425,8 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '800',
   },
-  pinActionRow: {
-    flexDirection: 'row',
-    gap: 12,
-  },
   modalCard: {
-    borderTopLeftRadius: 28,
-    borderTopRightRadius: 28,
+    borderRadius: 28,
     backgroundColor: '#ffffff',
     paddingHorizontal: 20,
     paddingTop: 24,
@@ -1255,7 +1449,7 @@ const styles = StyleSheet.create({
   fieldHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-start',
     gap: 12,
   },
   fieldLabel: {
@@ -1367,16 +1561,38 @@ const styles = StyleSheet.create({
   actionOverlay: {
     flex: 1,
     justifyContent: 'center',
-    paddingHorizontal: 16,
+    paddingHorizontal: 18,
   },
   actionCard: {
     alignSelf: 'center',
-    borderRadius: 28,
+    borderRadius: 32,
     backgroundColor: '#ffffff',
-    paddingHorizontal: 22,
-    paddingVertical: 26,
+    paddingHorizontal: 24,
+    paddingVertical: 28,
     alignItems: 'center',
-    gap: 14,
+    gap: 16,
+    shadowColor: '#0f172a',
+    shadowOpacity: 0.14,
+    shadowRadius: 24,
+    shadowOffset: {
+      width: 0,
+      height: 16,
+    },
+    elevation: 12,
+  },
+  actionHeaderBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  actionHeaderBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
   },
   actionTitle: {
     color: '#0f172a',
@@ -1390,10 +1606,37 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     textAlign: 'center',
   },
+  actionUrlChip: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderRadius: 18,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  actionUrlChipText: {
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  actionDivider: {
+    width: '100%',
+    height: 1,
+  },
   actionButtons: {
     width: '100%',
     gap: 12,
     marginTop: 6,
+  },
+  actionButtonRow: {
+    width: '100%',
+    flexDirection: 'row',
+    gap: 12,
+    marginTop: 2,
+  },
+  actionButtonHalf: {
+    flex: 1,
   },
   actionPrimaryButton: {
     width: '100%',
@@ -1412,9 +1655,8 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   actionSecondaryButton: {
-    width: '100%',
-    minHeight: 54,
-    borderRadius: 16,
+    minHeight: 56,
+    borderRadius: 18,
     borderWidth: 1,
     borderColor: '#cbd5e1',
     backgroundColor: '#ffffff',
@@ -1431,9 +1673,8 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   actionDeleteButton: {
-    width: '100%',
-    minHeight: 54,
-    borderRadius: 16,
+    minHeight: 56,
+    borderRadius: 18,
     backgroundColor: '#fee2e2',
     flexDirection: 'row',
     alignItems: 'center',
@@ -1455,7 +1696,7 @@ const styles = StyleSheet.create({
   scannerHeader: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-start',
     gap: 12,
     paddingTop: 8,
     paddingBottom: 20,
@@ -1559,6 +1800,257 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
 });
+function createThemeStyles(colors: AppThemeColors) {
+  return StyleSheet.create({
+    safeArea: {
+      backgroundColor: colors.background,
+    },
+    screen: {
+      backgroundColor: colors.background,
+    },
+    loadingText: {
+      color: colors.textMuted,
+    },
+    systemName: {
+      color: colors.text,
+    },
+    emptyState: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+    },
+    emptyTitle: {
+      color: colors.text,
+    },
+    emptyDescription: {
+      color: colors.textMuted,
+    },
+    floatingPinButton: {
+      backgroundColor: colors.surface,
+      borderColor: colors.accentSoft,
+      shadowColor: colors.shadow,
+    },
+    floatingPinButtonActive: {
+      backgroundColor: colors.accent,
+      borderColor: colors.accent,
+    },
+    floatingAddButton: {
+      backgroundColor: colors.accent,
+      shadowColor: colors.shadow,
+    },
+    modalBackdrop: {
+      backgroundColor: colors.overlay,
+    },
+    pinCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+      shadowColor: colors.shadow,
+    },
+    dashboardErrorCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+      shadowColor: colors.shadow,
+    },
+    dashboardErrorIcon: {
+      backgroundColor: colors.destructiveSoft,
+    },
+    dashboardErrorTitle: {
+      color: colors.text,
+    },
+    dashboardErrorBody: {
+      color: colors.textMuted,
+    },
+    dashboardErrorButton: {
+      backgroundColor: colors.accent,
+    },
+    pinTitle: {
+      color: colors.text,
+    },
+    pinDescription: {
+      color: colors.textMuted,
+    },
+    pinValueSurface: {
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceAlt,
+    },
+    pinValueText: {
+      color: colors.text,
+      letterSpacing: 4,
+    },
+    pinPlaceholderText: {
+      color: colors.textSoft,
+    },
+    pinErrorText: {
+      color: colors.destructive,
+    },
+    keypadTile: {
+      backgroundColor: colors.surfaceAlt,
+      borderColor: colors.borderSoft,
+    },
+    keypadUtilityTile: {
+      backgroundColor: colors.accentSoft,
+    },
+    keypadDigit: {
+      color: colors.text,
+    },
+    keypadUtilityText: {
+      color: colors.text,
+    },
+    modalCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+      shadowColor: colors.shadow,
+    },
+    modalTitle: {
+      color: colors.text,
+    },
+    modalDescription: {
+      color: colors.textMuted,
+    },
+    fieldLabel: {
+      color: colors.text,
+    },
+    iconPickerButton: {
+      backgroundColor: colors.accentSoft,
+    },
+    iconPickerButtonText: {
+      color: colors.accent,
+    },
+    iconResetButton: {
+      backgroundColor: colors.destructiveSoft,
+    },
+    iconResetButtonText: {
+      color: colors.destructive,
+    },
+    iconHelperText: {
+      color: colors.textMuted,
+    },
+    scanTrigger: {
+      backgroundColor: colors.accentSoft,
+    },
+    scanTriggerText: {
+      color: colors.accent,
+    },
+    input: {
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+    },
+    secondaryButton: {
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+    },
+    secondaryButtonText: {
+      color: colors.text,
+    },
+    primaryButton: {
+      backgroundColor: colors.accent,
+    },
+    primaryButtonText: {
+      color: colors.accentContrast,
+    },
+    actionCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+      shadowColor: colors.shadow,
+    },
+    actionHeaderBadge: {
+      backgroundColor: colors.accentSoft,
+    },
+    actionHeaderBadgeText: {
+      color: colors.accent,
+    },
+    actionTitle: {
+      color: colors.text,
+    },
+    actionUrl: {
+      color: colors.textMuted,
+    },
+    actionUrlChip: {
+      backgroundColor: colors.surfaceAlt,
+      borderWidth: 1,
+      borderColor: colors.borderSoft,
+    },
+    actionUrlChipText: {
+      color: colors.textMuted,
+    },
+    actionDivider: {
+      backgroundColor: colors.borderSoft,
+    },
+    actionPrimaryButton: {
+      backgroundColor: colors.accent,
+    },
+    actionPrimaryButtonText: {
+      color: colors.accentContrast,
+    },
+    actionSecondaryButton: {
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceAlt,
+    },
+    actionSecondaryButtonText: {
+      color: colors.text,
+    },
+    actionDeleteButton: {
+      backgroundColor: colors.destructiveSoft,
+    },
+    actionDeleteButtonText: {
+      color: colors.destructive,
+    },
+    scannerScreen: {
+      backgroundColor: colors.scannerBackground,
+    },
+    scannerTitle: {
+      color: '#f8fafc',
+    },
+    scannerSubtitle: {
+      color: '#cbd5e1',
+    },
+    scannerCloseButton: {
+      borderColor: colors.border,
+      backgroundColor: colors.mode === 'dark' ? colors.surfaceAlt : 'transparent',
+    },
+    scannerCloseText: {
+      color: '#e2e8f0',
+    },
+    scannerHelperText: {
+      color: '#cbd5e1',
+    },
+    scannerErrorTitle: {
+      color: '#f8fafc',
+    },
+    scannerErrorText: {
+      color: '#cbd5e1',
+    },
+    secondaryWideButton: {
+      borderColor: colors.border,
+      backgroundColor: colors.mode === 'dark' ? colors.surfaceAlt : 'transparent',
+    },
+    secondaryWideButtonText: {
+      color: '#e2e8f0',
+    },
+    cameraOverlay: {
+      backgroundColor: colors.scannerOverlay,
+    },
+    cameraGuide: {
+      borderColor: colors.scannerBorder,
+    },
+  });
+}
+
+
+
+
+
+
+
+
+
+
+
 
 
 

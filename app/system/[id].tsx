@@ -1,10 +1,11 @@
 import { useFocusEffect } from '@react-navigation/native';
 import { Camera } from 'expo-camera';
-import { Stack, useLocalSearchParams } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
+  Animated,
   BackHandler,
+  Easing,
   Linking,
   Platform,
   Pressable,
@@ -20,8 +21,12 @@ import type {
   WebViewOpenWindowEvent,
 } from 'react-native-webview/lib/WebViewTypes';
 
+import { type AppThemeColors, useAppTheme } from '@/lib/app-theme';
+import { setPendingDashboardError } from '@/lib/dashboard-error-store';
 import { getStoredSystemById } from '@/lib/system-storage';
 import type { SystemItem } from '@/types/system';
+
+const SPLASH_ICON = require('../../assets/images/splash-icon.png');
 
 const VIEWPORT_SCRIPT = `
   (function () {
@@ -48,9 +53,172 @@ type PermissionState = 'idle' | 'checking' | 'ready' | 'blocked';
 
 const INTERNAL_WEBVIEW_PROTOCOLS = new Set(['http:', 'https:', 'about:', 'data:', 'blob:']);
 
+function WebViewSplashLoader({ colors }: { colors: AppThemeColors }) {
+  const pulse = useRef(new Animated.Value(0)).current;
+  const spin = useRef(new Animated.Value(0)).current;
+  const drift = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    const pulseLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {
+          toValue: 1,
+          duration: 1400,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulse, {
+          toValue: 0,
+          duration: 1400,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+
+    const spinLoop = Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 3400,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      })
+    );
+
+    const driftLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(drift, {
+          toValue: 1,
+          duration: 2200,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(drift, {
+          toValue: 0,
+          duration: 2200,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+
+    pulseLoop.start();
+    spinLoop.start();
+    driftLoop.start();
+
+    return () => {
+      pulseLoop.stop();
+      spinLoop.stop();
+      driftLoop.stop();
+      pulse.stopAnimation();
+      spin.stopAnimation();
+      drift.stopAnimation();
+      pulse.setValue(0);
+      spin.setValue(0);
+      drift.setValue(0);
+    };
+  }, [drift, pulse, spin]);
+
+  const backdropOpacity = drift.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.08, 0.16],
+  });
+  const backdropScale = drift.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 1.06],
+  });
+  const glowOpacity = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.16, 0.36],
+  });
+  const glowScale = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.92, 1.08],
+  });
+  const circleScale = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.98, 1.03],
+  });
+  const circleTranslateY = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, -5],
+  });
+  const ringRotate = spin.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '360deg'],
+  });
+  const ringOpacity = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.36, 0.8],
+  });
+
+  return (
+    <View style={styles.loaderContent}>
+      <Animated.Image
+        source={SPLASH_ICON}
+        resizeMode="contain"
+        style={[
+          styles.loaderBackdropArtwork,
+          {
+            opacity: backdropOpacity,
+            transform: [{ scale: backdropScale }],
+          },
+        ]}
+      />
+
+      <Animated.View
+        style={[
+          styles.loaderGlow,
+          {
+            backgroundColor: colors.accent,
+            opacity: glowOpacity,
+            transform: [{ scale: glowScale }],
+          },
+        ]}
+      />
+
+      <Animated.View
+        style={[
+          styles.loaderCircle,
+          {
+            backgroundColor:
+              colors.mode === 'dark' ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.84)',
+            borderColor: colors.mode === 'dark' ? 'rgba(96, 165, 250, 0.2)' : 'rgba(37, 99, 235, 0.12)',
+            shadowColor: colors.shadow,
+            transform: [{ translateY: circleTranslateY }, { scale: circleScale }],
+          },
+        ]}>
+        <Animated.View
+          style={[
+            styles.loaderRing,
+            {
+              borderTopColor: colors.accent,
+              borderRightColor: colors.accent,
+              borderBottomColor: 'transparent',
+              borderLeftColor: 'transparent',
+              opacity: ringOpacity,
+              transform: [{ rotate: ringRotate }],
+            },
+          ]}
+        />
+        <View style={styles.loaderBrandBlock}>
+          <Text style={[styles.loaderBrandText, { color: colors.text }]}>ASM{`\n`}Digital</Text>
+        </View>
+      </Animated.View>
+    </View>
+  );
+}
+
 export default function SystemWebViewScreen() {
+  const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
+  const { colors } = useAppTheme();
+  const themedStyles = createThemeStyles(colors);
   const webViewRef = useRef<WebView>(null);
+  const hasHandledFatalErrorRef = useRef(false);
+  const loaderOpacity = useRef(new Animated.Value(1)).current;
+  const wasShowingLoaderRef = useRef(true);
+  const [isLoaderVisible, setIsLoaderVisible] = useState(true);
   const [system, setSystem] = useState<SystemItem | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
@@ -78,7 +246,9 @@ export default function SystemWebViewScreen() {
 
       if (!cameraPermission.granted) {
         setPermissionState('blocked');
-        setPermissionMessage('Izin kamera perlu diaktifkan agar halaman web bisa ambil foto dari perangkat.');
+        setPermissionMessage(
+          'Izin kamera perlu diaktifkan agar halaman web bisa ambil foto dari perangkat.'
+        );
         return;
       }
 
@@ -88,6 +258,10 @@ export default function SystemWebViewScreen() {
       setPermissionMessage('Akses kamera belum tersedia. Coba lagi atau buka pengaturan aplikasi.');
     }
   }, []);
+
+  useEffect(() => {
+    hasHandledFatalErrorRef.current = false;
+  }, [id]);
 
   useEffect(() => {
     let isMounted = true;
@@ -105,7 +279,7 @@ export default function SystemWebViewScreen() {
       }
     }
 
-    loadSystem();
+    void loadSystem();
 
     return () => {
       isMounted = false;
@@ -117,7 +291,7 @@ export default function SystemWebViewScreen() {
       return;
     }
 
-    requestNativePermissions();
+    void requestNativePermissions();
   }, [permissionState, requestNativePermissions, system]);
 
   useEffect(() => {
@@ -188,36 +362,89 @@ export default function SystemWebViewScreen() {
     void Linking.openURL(targetUrl).catch(() => undefined);
   }, []);
 
-  function handleReload() {
-    setHasError(false);
-    setHasInitialPageLoaded(false);
-    webViewRef.current?.reload();
-  }
+  const returnToDashboardWithError = useCallback(
+    (title: string, message: string) => {
+      if (hasHandledFatalErrorRef.current) {
+        return;
+      }
+
+      hasHandledFatalErrorRef.current = true;
+      setPendingDashboardError({ title, message });
+      setHasError(true);
+      setHasInitialPageLoaded(true);
+      router.dismissTo('/');
+    },
+    [router]
+  );
+
+  useEffect(() => {
+    if (isLoading || system) {
+      return;
+    }
+
+    returnToDashboardWithError(
+      'Sistem tidak ditemukan',
+      'Data sistem ini tidak tersedia lagi di perangkat. Kembali ke dashboard lalu tambahkan ulang jika perlu.'
+    );
+  }, [isLoading, returnToDashboardWithError, system]);
+
+  const shouldShowLoader =
+    !hasError && (isLoading || permissionState === 'checking' || !hasInitialPageLoaded);
+
+  useEffect(() => {
+    loaderOpacity.stopAnimation();
+
+    if (shouldShowLoader) {
+      if (!isLoaderVisible) {
+        setIsLoaderVisible(true);
+        loaderOpacity.setValue(0);
+      }
+
+      if (wasShowingLoaderRef.current) {
+        loaderOpacity.setValue(1);
+      } else {
+        Animated.timing(loaderOpacity, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      }
+    } else if (isLoaderVisible) {
+      Animated.timing(loaderOpacity, {
+        toValue: 0,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setIsLoaderVisible(false);
+        }
+      });
+    }
+
+    wasShowingLoaderRef.current = shouldShowLoader;
+  }, [isLoaderVisible, loaderOpacity, shouldShowLoader]);
 
   if (!isLoading && !system) {
-    return (
-      <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
-        <Stack.Screen options={{ title: 'Sistem tidak ditemukan' }} />
-        <Text style={styles.feedbackTitle}>Sistem tidak ditemukan</Text>
-        <Text style={styles.feedbackBody}>
-          Data sistem ini tidak ada di penyimpanan lokal. Kembali ke dashboard lalu tambahkan ulang
-          jika perlu.
-        </Text>
-      </SafeAreaView>
-    );
+    return null;
   }
 
   if (Platform.OS === 'web' && system) {
     return (
-      <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
+      <SafeAreaView
+        style={[styles.feedbackContainer, themedStyles.feedbackContainer]}
+        edges={['top', 'left', 'right', 'bottom']}>
         <Stack.Screen options={{ title: system.name }} />
-        <Text style={styles.feedbackTitle}>{system.name}</Text>
-        <Text style={styles.feedbackBody}>
-          WebView native dipakai untuk akses cookie, kamera, dan file upload. Saat dijalankan di web,
-          sistem ini dibuka lewat browser tab biasa.
+        <Text style={[styles.feedbackTitle, themedStyles.feedbackTitle]}>{system.name}</Text>
+        <Text style={[styles.feedbackBody, themedStyles.feedbackBody]}>
+          WebView native dipakai untuk akses cookie, kamera, dan file upload. Saat dijalankan di
+          web, sistem ini dibuka lewat browser tab biasa.
         </Text>
-        <Pressable style={styles.primaryButton} onPress={() => Linking.openURL(system.url)}>
-          <Text style={styles.primaryButtonText}>Buka URL</Text>
+        <Pressable
+          style={[styles.primaryButton, themedStyles.primaryButton]}
+          onPress={() => Linking.openURL(system.url)}>
+          <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>Buka URL</Text>
         </Pressable>
       </SafeAreaView>
     );
@@ -225,43 +452,47 @@ export default function SystemWebViewScreen() {
 
   if (permissionState === 'blocked' && system) {
     return (
-      <SafeAreaView style={styles.feedbackContainer} edges={['left', 'right', 'bottom']}>
+      <SafeAreaView
+        style={[styles.feedbackContainer, themedStyles.feedbackContainer]}
+        edges={['top', 'left', 'right', 'bottom']}>
         <Stack.Screen options={{ title: system.name }} />
-        <Text style={styles.feedbackTitle}>Izin kamera diperlukan</Text>
-        <Text style={styles.feedbackBody}>
+        <Text style={[styles.feedbackTitle, themedStyles.feedbackTitle]}>
+          Izin kamera diperlukan
+        </Text>
+        <Text style={[styles.feedbackBody, themedStyles.feedbackBody]}>
           {permissionMessage ?? 'Akses kamera belum tersedia untuk WebView ini.'}
         </Text>
         <View style={styles.permissionActions}>
-          <Pressable style={styles.primaryButton} onPress={requestNativePermissions}>
-            <Text style={styles.primaryButtonText}>Coba Lagi</Text>
+          <Pressable
+            style={[styles.primaryButton, themedStyles.primaryButton]}
+            onPress={requestNativePermissions}>
+            <Text style={[styles.primaryButtonText, themedStyles.primaryButtonText]}>
+              Coba Lagi
+            </Text>
           </Pressable>
-          <Pressable style={styles.secondaryButton} onPress={() => Linking.openSettings()}>
-            <Text style={styles.secondaryButtonText}>Buka Pengaturan</Text>
+          <Pressable
+            style={[styles.secondaryButton, themedStyles.secondaryButton]}
+            onPress={() => Linking.openSettings()}>
+            <Text style={[styles.secondaryButtonText, themedStyles.secondaryButtonText]}>
+              Buka Pengaturan
+            </Text>
           </Pressable>
         </View>
       </SafeAreaView>
     );
   }
 
-  const loaderMessage = isLoading
-    ? 'Menyiapkan WebView...'
-    : permissionState === 'checking'
-      ? 'Menyiapkan akses kamera...'
-      : system
-        ? `Memuat ${system.name}...`
-        : 'Menyiapkan WebView...';
-
-  const showLoader = !hasError && (isLoading || permissionState === 'checking' || !hasInitialPageLoaded);
-
   return (
-    <SafeAreaView style={styles.container} edges={['left', 'right', 'bottom']}>
+    <SafeAreaView
+      style={[styles.container, themedStyles.container]}
+      edges={['top', 'left', 'right', 'bottom']}>
       <Stack.Screen options={{ title: system?.name ?? 'Memuat sistem...' }} />
-      <View style={styles.webviewStage}>
+      <View style={[styles.webviewStage, themedStyles.webviewStage]}>
         {system && permissionState === 'ready' ? (
           <WebView
             ref={webViewRef}
             source={{ uri: system.url }}
-            style={styles.webview}
+            style={[styles.webview, themedStyles.webview]}
             containerStyle={styles.webviewContainer}
             originWhitelist={['*']}
             javaScriptEnabled
@@ -288,18 +519,33 @@ export default function SystemWebViewScreen() {
             showsHorizontalScrollIndicator={false}
             thirdPartyCookiesEnabled
             injectedJavaScriptBeforeContentLoaded={VIEWPORT_SCRIPT}
-            onLoadStart={() => setHasError(false)}
+            onLoadStart={() => {
+              setHasError(false);
+              setHasInitialPageLoaded(false);
+            }}
             onLoad={() => {
               setHasError(false);
               setHasInitialPageLoaded(true);
             }}
-            onError={() => {
-              setHasError(true);
-              setHasInitialPageLoaded(true);
+            onError={(event) => {
+              const description = event.nativeEvent.description?.trim();
+              returnToDashboardWithError(
+                'Gagal membuka sistem',
+                description
+                  ? `Halaman tidak bisa dibuka: ${description}`
+                  : 'WebView tidak dapat membuka URL sistem. Periksa alamat atau server tujuan lalu coba lagi.'
+              );
             }}
-            onHttpError={() => {
-              setHasError(true);
-              setHasInitialPageLoaded(true);
+            onHttpError={(event) => {
+              const isTopFrame = (event.nativeEvent as { isTopFrame?: boolean }).isTopFrame;
+              if (isTopFrame === false) {
+                return;
+              }
+
+              returnToDashboardWithError(
+                'Halaman tidak ditemukan',
+                `Server mengembalikan status ${event.nativeEvent.statusCode}. Periksa URL sistem atau ketersediaan server lalu coba lagi.`
+              );
             }}
             onOpenWindow={handleOpenWindow}
             onNavigationStateChange={handleNavigationStateChange}
@@ -307,24 +553,13 @@ export default function SystemWebViewScreen() {
           />
         ) : null}
 
-        {showLoader ? (
-          <View style={styles.loaderOverlay}>
-            <ActivityIndicator size="large" color="#60a5fa" />
-            <Text style={styles.loadingText}>{loaderMessage}</Text>
-          </View>
+        {isLoaderVisible ? (
+          <Animated.View style={[styles.loaderOverlay, themedStyles.loaderOverlay, { opacity: loaderOpacity }]}>
+            <WebViewSplashLoader colors={colors} />
+          </Animated.View>
         ) : null}
 
-        {hasError ? (
-          <View style={styles.errorOverlay}>
-            <Text style={styles.errorTitle}>Halaman belum bisa dimuat</Text>
-            <Text style={styles.errorText}>
-              Periksa URL sistem, koneksi internet, atau server tujuan lalu coba lagi.
-            </Text>
-            <Pressable style={styles.primaryButton} onPress={handleReload}>
-              <Text style={styles.primaryButtonText}>Muat Ulang</Text>
-            </Pressable>
-          </View>
-        ) : null}
+
       </View>
     </SafeAreaView>
   );
@@ -351,13 +586,59 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 12,
-    backgroundColor: '#0f172a',
+    backgroundColor: 'rgba(2, 6, 23, 0.84)',
+    overflow: 'hidden',
     paddingHorizontal: 24,
   },
-  loadingText: {
-    color: '#cbd5e1',
-    fontSize: 15,
+  loaderContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '100%',
+    height: '100%',
+  },
+  loaderBackdropArtwork: {
+    position: 'absolute',
+    width: '74%',
+    height: '74%',
+  },
+  loaderGlow: {
+    position: 'absolute',
+    width: 204,
+    height: 204,
+    borderRadius: 999,
+  },
+  loaderCircle: {
+    width: 176,
+    height: 176,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowOpacity: 0.18,
+    shadowRadius: 24,
+    shadowOffset: {
+      width: 0,
+      height: 18,
+    },
+    elevation: 12,
+  },
+  loaderRing: {
+    position: 'absolute',
+    width: 148,
+    height: 148,
+    borderRadius: 999,
+    borderWidth: 3,
+  },
+  loaderBrandBlock: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+  },
+  loaderBrandText: {
+    fontSize: 32,
+    lineHeight: 36,
+    fontWeight: '800',
+    letterSpacing: 0.2,
     textAlign: 'center',
   },
   feedbackContainer: {
@@ -405,25 +686,53 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
   },
-  errorOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 14,
-    backgroundColor: 'rgba(15, 23, 42, 0.96)',
-    paddingHorizontal: 24,
-  },
-  errorTitle: {
-    color: '#f8fafc',
-    fontSize: 24,
-    fontWeight: '800',
-    textAlign: 'center',
-  },
-  errorText: {
-    color: '#cbd5e1',
-    fontSize: 15,
-    lineHeight: 22,
-    textAlign: 'center',
-  },
+
+
 });
+
+function createThemeStyles(colors: AppThemeColors) {
+  return StyleSheet.create({
+    container: {
+      backgroundColor: colors.backgroundMuted,
+    },
+    webviewStage: {
+      backgroundColor: colors.backgroundMuted,
+    },
+    webview: {
+      backgroundColor: colors.surface,
+    },
+    loaderOverlay: {
+      backgroundColor:
+        colors.mode === 'dark' ? 'rgba(2, 6, 23, 0.76)' : 'rgba(248, 250, 252, 0.8)',
+    },
+    feedbackContainer: {
+      backgroundColor: colors.backgroundMuted,
+    },
+    feedbackTitle: {
+      color: colors.text,
+    },
+    feedbackBody: {
+      color: colors.textMuted,
+    },
+    primaryButton: {
+      backgroundColor: colors.accent,
+    },
+    primaryButtonText: {
+      color: colors.accentContrast,
+    },
+    secondaryButton: {
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+    },
+    secondaryButtonText: {
+      color: colors.text,
+    },
+
+
+  });
+}
+
+
+
+
 
