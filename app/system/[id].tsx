@@ -593,6 +593,7 @@ export default function SystemWebViewScreen() {
   const activeBridgeRequestIdRef = useRef<string | null>(null);
   const loaderOpacity = useRef(new Animated.Value(1)).current;
   const wasShowingLoaderRef = useRef(true);
+  const hasResolvedInitialLoadRef = useRef(false);
   const [isLoaderVisible, setIsLoaderVisible] = useState(true);
   const [system, setSystem] = useState<SystemItem | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -875,6 +876,16 @@ export default function SystemWebViewScreen() {
     [handleBridgeRequest]
   );
 
+  const markInitialPageLoaded = useCallback(() => {
+    if (hasHandledFatalErrorRef.current || hasResolvedInitialLoadRef.current) {
+      return;
+    }
+
+    hasResolvedInitialLoadRef.current = true;
+    setHasError(false);
+    setHasInitialPageLoaded(true);
+  }, []);
+
   useEffect(() => {
     hasHandledFatalErrorRef.current = false;
   }, [id]);
@@ -907,6 +918,7 @@ export default function SystemWebViewScreen() {
       return;
     }
 
+    hasResolvedInitialLoadRef.current = false;
     setHasError(false);
     setHasInitialPageLoaded(false);
   }, [system]);
@@ -1095,15 +1107,26 @@ export default function SystemWebViewScreen() {
             injectedJavaScript={WEBVIEW_BOOTSTRAP_SCRIPT}
             onMessage={handleWebViewMessage}
             onLoadStart={() => {
-              setHasError(false);
-              setHasInitialPageLoaded(false);
+              if (!hasResolvedInitialLoadRef.current) {
+                setHasError(false);
+                setHasInitialPageLoaded(false);
+              }
+            }}
+            onLoadProgress={(event) => {
+              if (
+                !hasResolvedInitialLoadRef.current &&
+                event.nativeEvent.progress >= 0.45 &&
+                !hasHandledFatalErrorRef.current
+              ) {
+                markInitialPageLoaded();
+              }
             }}
             onLoad={() => {
-              setHasError(false);
-              setHasInitialPageLoaded(true);
+              markInitialPageLoaded();
             }}
             onLoadEnd={() => {
               webViewRef.current?.injectJavaScript(WEBVIEW_BOOTSTRAP_SCRIPT);
+              markInitialPageLoaded();
             }}
             onError={(event) => {
               const description = event.nativeEvent.description?.trim();
@@ -1490,3 +1513,10 @@ function createThemeStyles(colors: AppThemeColors) {
     },
   });
 }
+
+
+
+
+
+
+
