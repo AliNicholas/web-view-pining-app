@@ -63,6 +63,10 @@ type NativeImagePayload = {
   base64: string | null;
   dataUrl: string | null;
 };
+type NativeImagePayloadOptions = {
+  includeBase64: boolean;
+  includeDataUrl: boolean;
+};
 
 const NATIVE_BRIDGE_ACTIONS = ['scanQr', 'takePhoto', 'pickImage', 'getCapabilities'] as const;
 const BRIDGE_CAPABILITIES = {
@@ -213,22 +217,41 @@ const WEBVIEW_BOOTSTRAP_SCRIPT = `
       return null;
     }
 
+    function parseAcceptTokens(accept) {
+      return String(accept || '')
+        .toLowerCase()
+        .split(',')
+        .map(function (token) {
+          return token.trim();
+        })
+        .filter(Boolean);
+    }
+
+    function isImageAcceptToken(token) {
+      return token === 'image/*' || token.indexOf('image/') === 0;
+    }
+
+    function isPureImageAccept(accept) {
+      var tokens = parseAcceptTokens(accept);
+      return tokens.length > 0 && tokens.every(isImageAcceptToken);
+    }
+
     function shouldUseNativeFileBridge(input) {
-      if (!input || String(input.type || '').toLowerCase() !== 'file' || input.disabled) {
+      if (!input || String(input.type || '').toLowerCase() !== 'file' || input.disabled || input.multiple) {
         return false;
       }
 
-      var accept = String(input.getAttribute('accept') || '').toLowerCase();
+      var accept = String(input.getAttribute('accept') || '');
       var capture = String(input.getAttribute('capture') || '').toLowerCase();
       if (capture) {
-        return true;
+        return !accept || isPureImageAccept(accept);
       }
 
       if (!accept) {
         return false;
       }
 
-      return accept.indexOf('image') !== -1;
+      return isPureImageAccept(accept);
     }
 
     function chooseNativeFileAction(input) {
@@ -300,9 +323,12 @@ const WEBVIEW_BOOTSTRAP_SCRIPT = `
 
       var action = chooseNativeFileAction(input);
       bridgeRequest(action, {
+        source: 'file-input',
         accept: String(input.getAttribute('accept') || ''),
         capture: String(input.getAttribute('capture') || ''),
         multiple: !!input.multiple,
+        includeDataUrl: true,
+        includeBase64: false,
       })
         .then(function (asset) {
           var assigned = assignAssetToInput(input, asset);
@@ -421,12 +447,20 @@ function mimeTypeToExtension(mimeType: string) {
   return subtype.replace(/[^a-z0-9]+/gi, '') || 'jpg';
 }
 
-function buildNativeImagePayload(asset: ImagePicker.ImagePickerAsset): NativeImagePayload {
+function getPayloadBooleanFlag(payload: Record<string, unknown> | undefined, key: string) {
+  return payload?.[key] === true;
+}
+
+function buildNativeImagePayload(
+  asset: ImagePicker.ImagePickerAsset,
+  options: NativeImagePayloadOptions
+): NativeImagePayload {
   const mimeType = asset.mimeType ?? 'image/jpeg';
   const extension = mimeTypeToExtension(mimeType);
   const fileName = asset.fileName ?? `capture-${Date.now()}.${extension}`;
-  const base64 = asset.base64 ?? null;
-  const dataUrl = base64 ? `data:${mimeType};base64,${base64}` : null;
+  const rawBase64 = asset.base64 ?? null;
+  const dataUrl = options.includeDataUrl && rawBase64 ? `data:${mimeType};base64,${rawBase64}` : null;
+  const base64 = options.includeBase64 ? rawBase64 : null;
 
   return {
     uri: asset.uri,
@@ -762,6 +796,12 @@ export default function SystemWebViewScreen() {
       }
 
       try {
+        const shouldIncludeDataUrl =
+          request.payload?.source === 'file-input' ||
+          getPayloadBooleanFlag(request.payload, 'includeDataUrl');
+        const shouldIncludeBase64 = getPayloadBooleanFlag(request.payload, 'includeBase64');
+        const shouldReadBase64 = shouldIncludeDataUrl || shouldIncludeBase64;
+
         if (request.action === 'takePhoto') {
           const currentPermission = await ImagePicker.getCameraPermissionsAsync();
           const permission = currentPermission.granted
@@ -782,7 +822,7 @@ export default function SystemWebViewScreen() {
             mediaTypes: ['images'],
             allowsEditing: false,
             quality: 0.65,
-            base64: true,
+            base64: shouldReadBase64,
             exif: false,
           });
 
@@ -794,7 +834,10 @@ export default function SystemWebViewScreen() {
           emitBridgeSuccess(
             request.requestId,
             request.action,
-            buildNativeImagePayload(result.assets[0])
+            buildNativeImagePayload(result.assets[0], {
+              includeBase64: shouldIncludeBase64,
+              includeDataUrl: shouldIncludeDataUrl,
+            })
           );
           return;
         }
@@ -818,7 +861,7 @@ export default function SystemWebViewScreen() {
           mediaTypes: ['images'],
           allowsEditing: false,
           quality: 0.7,
-          base64: true,
+          base64: shouldReadBase64,
           exif: false,
         });
 
@@ -830,7 +873,10 @@ export default function SystemWebViewScreen() {
         emitBridgeSuccess(
           request.requestId,
           request.action,
-          buildNativeImagePayload(result.assets[0])
+          buildNativeImagePayload(result.assets[0], {
+            includeBase64: shouldIncludeBase64,
+            includeDataUrl: shouldIncludeDataUrl,
+          })
         );
       } catch {
         emitBridgeError(
@@ -1513,6 +1559,16 @@ function createThemeStyles(colors: AppThemeColors) {
     },
   });
 }
+
+
+
+
+
+
+
+
+
+
 
 
 

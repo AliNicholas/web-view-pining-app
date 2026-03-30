@@ -532,6 +532,7 @@ export default function DashboardScreen() {
       closeScanner();
     } catch {
       setScannerMessage('QR tidak berisi tautan URL yang valid. Coba scan ulang atau isi manual.');
+      setIsScannerLocked(false);
     }
   }
 
@@ -2069,6 +2070,8 @@ function createThemeStyles(colors: AppThemeColors) {
     },
   });
 }
+
+
 
 
 

@@ -122,7 +122,11 @@ export function AppThemeProvider({ children }: { children: ReactNode }) {
   };
 
   const toggleMode = () => {
-    setMode(mode === 'light' ? 'dark' : 'light');
+    setModeState((currentMode) => {
+      const nextMode = currentMode === 'light' ? 'dark' : 'light';
+      void AsyncStorage.setItem(STORAGE_KEY, nextMode).catch(() => undefined);
+      return nextMode;
+    });
   };
 
   const colors = mode === 'dark' ? DARK_THEME : LIGHT_THEME;
@@ -149,3 +153,4 @@ export function useAppTheme() {
 
   return context;
 }
+
